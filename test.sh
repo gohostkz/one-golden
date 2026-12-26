@@ -59,6 +59,13 @@ build_fixture() {
     echo "nm" > "$FX"/etc/NetworkManager/system-connections/enp3s0.nmconnection
     echo "0123456789abcdef0123456789abcdef" > "$FX"/etc/machine-id
     echo "cache" > "$FX"/var/cache/dnf/x
+    echo "pw-backup" > "$FX"/etc/shadow-
+    echo "pw-live" > "$FX"/etc/shadow
+    mkdir -p "$FX"/var/lib/dnf
+    echo "dnfdb" > "$FX"/var/lib/dnf/history.sqlite
+    echo "dnfshm" > "$FX"/var/lib/dnf/history.sqlite-shm
+    echo "dnfwal" > "$FX"/var/lib/dnf/history.sqlite-wal
+    echo "rpmdb" > "$FX"/var/lib/dnf/rpmdb-marker
 
     mkdir -p "$BIN"
     for cmd in systemctl journalctl auditctl dnf who; do
@@ -138,6 +145,10 @@ check "apply: NM profile removed" "[ ! -e '$FX/etc/NetworkManager/system-connect
 check "apply: seen-bssids removed" "[ ! -e '$FX/var/lib/NetworkManager/seen-bssids' ]"
 check "apply: AIDE database removed" "[ ! -e '$FX/var/lib/aide/aide.db.gz' ] && [ ! -e '$FX/var/lib/aide/aide.db.new.gz' ]"
 check "apply: dbus machine-id removed" "[ ! -e '$FX/var/lib/dbus/machine-id' ]"
+check "apply: /etc/shadow- removed" "[ ! -e '$FX/etc/shadow-' ]"
+check "apply: /etc/shadow kept" "[ -s '$FX/etc/shadow' ]"
+check "apply: dnf history database removed (db, shm, wal)" "[ ! -e '$FX/var/lib/dnf/history.sqlite' ] && [ ! -e '$FX/var/lib/dnf/history.sqlite-shm' ] && [ ! -e '$FX/var/lib/dnf/history.sqlite-wal' ]"
+check "apply: rpmdb-marker kept" "[ -s '$FX/var/lib/dnf/rpmdb-marker' ]"
 check "apply: machine-id emptied" "[ ! -s '$FX/etc/machine-id' ]"
 check "apply: root history emptied" "[ -f '$FX/root/.bash_history' ] && [ ! -s '$FX/root/.bash_history' ]"
 check "apply: KEYS: authorized_keys kept (2 lines)" "[ \"\$(wc -l < '$FX/root/.ssh/authorized_keys')\" -eq 2 ] && grep -q 'AAAAkeyone' '$FX/root/.ssh/authorized_keys'"

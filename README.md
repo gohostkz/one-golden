@@ -1,6 +1,6 @@
 # one-golden
 
-Version 1.0.0.
+Version 1.1.0.
 
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
 traces of the machine it ran on, and it removes itself afterwards.
@@ -16,7 +16,8 @@ traces of the machine it ran on, and it removes itself afterwards.
 | Logs | journal, archived and rotated logs; other `/var/log` files are truncated |
 | Shell history | root and user `.bash_history`, `.viminfo`, `.lesshst`, `.wget-hsts` |
 | Installer and OpenSCAP leftovers | `anaconda-ks.cfg`, one-context RPM, `/root/cis-audit`, `/tmp/oscap.*` |
-| Identity and entropy | `/etc/machine-id` (emptied), D-Bus machine ID, random seed |
+| Identity and entropy | `/etc/machine-id` (emptied), D-Bus machine ID, random seed, `/etc/shadow-` backup |
+| Package history | dnf history database (`/var/lib/dnf/history.sqlite*`); rpmdb is kept |
 | Network and cache | NetworkManager state and `enp3s0` profile, dnf cache, AIDE database |
 | Itself | the script and `/root/run`, only after a run with no errors |
 
@@ -53,7 +54,7 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=54 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=58 FAIL=0
 ```
 
 ## Not covered

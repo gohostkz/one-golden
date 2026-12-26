@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.0.0.
+# Golden image preparation for AlmaLinux 10. Version 1.1.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -68,7 +68,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.0.0)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.1.0)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -115,7 +115,12 @@ fi
 act 'for d in /root /home; do [ -d "$d" ] || continue; find "$d" -maxdepth 2 \( -name ".bash_history" -o -name ".python_history" -o -name ".mysql_history" -o -name ".psql_history" -o -name ".viminfo" -o -name ".lesshst" \) -exec rm -f {} + || exit 1; done'
 
 # ---------------------------------------------------------------
-step "7. Network, entropy and cache traces"
+step "7. Password backup and dnf history (rpmdb is kept)"
+act 'rm -f /etc/shadow-'
+act 'rm -f /var/lib/dnf/history.sqlite /var/lib/dnf/history.sqlite-shm /var/lib/dnf/history.sqlite-wal'
+
+# ---------------------------------------------------------------
+step "8. Network, entropy and cache traces"
 act 'rm -f /var/lib/systemd/random-seed'
 act 'rm -f /var/lib/NetworkManager/seen-bssids /var/lib/NetworkManager/timestamps'
 if [ "$CLEAN_NM_PROFILE" -eq 1 ]; then
@@ -127,17 +132,17 @@ if [ "$CLEAN_AIDE_DB" -eq 1 ]; then
 fi
 
 # ---------------------------------------------------------------
-step "8. Machine ID (systemd creates a new one on first boot)"
+step "9. Machine ID (systemd creates a new one on first boot)"
 act ': > /etc/machine-id'
 act 'rm -f /var/lib/dbus/machine-id'
 
 # ---------------------------------------------------------------
-step "9. Last: current root shell history"
+step "10. Last: current root shell history"
 act ': > /root/.bash_history'
 echo "  Before exiting run: history -c"
 
 if [ "$REMOVE_SELF" -eq 1 ]; then
-    step "10. Self-removal: this script and /root/run"
+    step "11. Self-removal: this script and /root/run"
     if [ "$APPLY" -eq 0 ]; then
         act 'rm -rf /root/run'
     elif [ "$FAILED" -eq 0 ]; then
