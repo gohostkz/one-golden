@@ -1,15 +1,14 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.1.0.
+# Golden image preparation for AlmaLinux 10. Version 1.2.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
 # Help:              bash /root/run/prepare-golden-image.sh --help
 #
-# Keys are NEVER removed:
-#   - /root/.ssh/authorized_keys
-#   - /etc/ssh/ssh_host_* (SSH host keys)
-# Also not changed: PermitRootLogin, PasswordAuthentication, one-context,
-# the CONTEXT ISO and the hostname. Those decisions are made separately.
+# Removed: /root/.ssh/authorized_keys (REMOVE_ROOT_AUTHORIZED_KEYS=1).
+# Kept:    SSH host keys (/etc/ssh/ssh_host_*), so clones get their own keys
+#          only if one-context regenerates them. Not changed: PermitRootLogin,
+#          PasswordAuthentication, one-context, the CONTEXT ISO, the hostname.
 #
 # Order: journal and daemons -> logs -> temp files -> artifacts ->
 # network/entropy traces -> machine-id -> root shell history (last).
@@ -25,6 +24,7 @@ REMOVE_CIS_AUDIT=1      # remove /root/cis-audit (OpenSCAP reports and scripts)
 CLEAN_NM_PROFILE=1      # remove the enp3s0 NetworkManager profile (static host IP)
 CLEAN_AIDE_DB=1         # remove the AIDE database (reinitialise on clones)
 REMOVE_SELF=1           # after a successful cleanup remove this script and /root/run
+REMOVE_ROOT_AUTHORIZED_KEYS=1  # remove /root/.ssh/authorized_keys
 
 APPLY=0
 for arg in "$@"; do
@@ -68,13 +68,13 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.1.0)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.2.0)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
 if command -v who >/dev/null 2>&1; then who; else echo "  - who not available, skipped"; fi
-echo "  authorized_keys: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo none) lines (not touched)"
-echo "  ssh host keys: $(ls /etc/ssh/ssh_host_* 2>/dev/null | wc -l) files (not touched)"
+echo "  authorized_keys: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo none) lines (removed in step 6 if enabled)"
+echo "  ssh host keys: $(ls /etc/ssh/ssh_host_* 2>/dev/null | wc -l) files (kept)"
 
 # ---------------------------------------------------------------
 step "1. journald: rotate and drop archives"
@@ -109,6 +109,9 @@ act 'for d in /tmp /var/tmp; do [ -d "$d" ] || continue; find "$d" -mindepth 1 -
 step "6. Installation and root session artifacts"
 act 'rm -f /root/anaconda-ks.cfg /root/one-context-*.rpm'
 act 'rm -f /root/.viminfo /root/.lesshst /root/.wget-hsts'
+if [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 1 ]; then
+    act 'rm -f /root/.ssh/authorized_keys'
+fi
 if [ "$REMOVE_CIS_AUDIT" -eq 1 ]; then
     act 'rm -rf /root/cis-audit'
 fi
@@ -153,8 +156,8 @@ if [ "$REMOVE_SELF" -eq 1 ]; then
 fi
 
 echo
-echo "Not touched (keys and decisions):"
-echo "  - /root/.ssh/authorized_keys and /etc/ssh/ssh_host_*"
+echo "Kept (decisions):"
+echo "  - /etc/ssh/ssh_host_* (SSH host keys)"
 echo "  - PermitRootLogin, PasswordAuthentication (sshd)"
 echo "  - one-context and the CONTEXT ISO, hostname"
 echo

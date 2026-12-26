@@ -1,6 +1,6 @@
 # one-golden
 
-Version 1.1.0.
+Version 1.2.0.
 
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
 traces of the machine it ran on, and it removes itself afterwards.
@@ -18,17 +18,22 @@ traces of the machine it ran on, and it removes itself afterwards.
 | Installer and OpenSCAP leftovers | `anaconda-ks.cfg`, one-context RPM, `/root/cis-audit`, `/tmp/oscap.*` |
 | Identity and entropy | `/etc/machine-id` (emptied), D-Bus machine ID, random seed, `/etc/shadow-` backup |
 | Package history | dnf history database (`/var/lib/dnf/history.sqlite*`); rpmdb is kept |
+| Root access | `/root/.ssh/authorized_keys` (clones get their key from the context) |
 | Network and cache | NetworkManager state and `enp3s0` profile, dnf cache, AIDE database |
 | Itself | the script and `/root/run`, only after a run with no errors |
 
 ## What it keeps
 
-- `/root/.ssh/authorized_keys`
 - SSH host keys (`/etc/ssh/ssh_host_*`)
 - `PermitRootLogin` and `PasswordAuthentication`
 - one-context, the CONTEXT ISO, the hostname
+- installed packages (see the note below)
 
-These are operator decisions. The script leaves them alone on purpose.
+Operator decisions stay with the operator. The script does not change them.
+
+**Note on postfix.** The CIS rule `package_postfix_installed` runs
+`dnf install -y postfix` during remediation, so a CIS-remediated image contains
+postfix. Removing it fails that rule.
 
 ## Settings
 
@@ -40,6 +45,7 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 | `CLEAN_NM_PROFILE` | `1` | Remove the static-IP NetworkManager profile |
 | `CLEAN_AIDE_DB` | `1` | Remove the AIDE database |
 | `REMOVE_SELF` | `1` | Remove the script after a clean run |
+| `REMOVE_ROOT_AUTHORIZED_KEYS` | `1` | Remove `/root/.ssh/authorized_keys` |
 
 ## Behaviour
 
@@ -54,11 +60,11 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=58 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=57 FAIL=0
 ```
 
 ## Not covered
 
-- First boot of a clone: machine-ID regeneration, host key creation, one-context, networking.
+- First boot of a clone: machine-ID regeneration, host key creation, one-context (it recreates `/etc/shadow-` and the NetworkManager profile on every boot), networking.
 - CIS or OpenSCAP compliance.
 - Test the full run on a disposable clone before you use the image.

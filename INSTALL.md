@@ -7,7 +7,7 @@ what gets removed are in the [README](README.md).
 
 ```bash
 git clone git@github.com:gohostkz/one-golden.git && cd one-golden
-bash test.sh                # expects TOTAL: PASS=58 FAIL=0
+bash test.sh                # expects TOTAL: PASS=57 FAIL=0
 shellcheck prepare-golden-image.sh test.sh
 ```
 
@@ -51,7 +51,7 @@ or a rescue image.
 test ! -e /root/run                          && echo "script removed"
 test ! -s /etc/machine-id                    && echo "machine-id empty"
 test ! -s /root/.bash_history                && echo "root history empty"
-test -s /root/.ssh/authorized_keys           && echo "authorized_keys kept"
+test ! -e /root/.ssh/authorized_keys         && echo "authorized_keys removed"
 ls /etc/ssh/ssh_host_* >/dev/null            && echo "host keys kept"
 poweroff
 ```

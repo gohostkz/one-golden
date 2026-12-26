@@ -105,7 +105,7 @@ check "dry-run: exit code 0" "[ $rc -eq 0 ]"
 check "dry-run: nothing changed" "[ \"\$before\" = \"\$after\" ]"
 check "dry-run: prints [dry-run]" "echo \"\$out\" | grep -q '\[dry-run\]'"
 check "dry-run: only who and existence checks (systemctl cat) ran" "! grep -v -E '^(who |systemctl cat )' '$LOG' | grep -q ."
-check "dry-run: no key path appears in a destructive action" "! echo \"\$out\" | grep '\[dry-run\]' | grep -E 'authorized_keys|ssh_host' | grep -qE 'rm |truncate|: >'"
+check "dry-run: SSH host keys never in a destructive action" "! echo \"\$out\" | grep '\[dry-run\]' | grep 'ssh_host' | grep -qE 'rm |truncate|: >'"
 
 echo "== Arguments"
 : > "$LOG"
@@ -151,19 +151,18 @@ check "apply: dnf history database removed (db, shm, wal)" "[ ! -e '$FX/var/lib/
 check "apply: rpmdb-marker kept" "[ -s '$FX/var/lib/dnf/rpmdb-marker' ]"
 check "apply: machine-id emptied" "[ ! -s '$FX/etc/machine-id' ]"
 check "apply: root history emptied" "[ -f '$FX/root/.bash_history' ] && [ ! -s '$FX/root/.bash_history' ]"
-check "apply: KEYS: authorized_keys kept (2 lines)" "[ \"\$(wc -l < '$FX/root/.ssh/authorized_keys')\" -eq 2 ] && grep -q 'AAAAkeyone' '$FX/root/.ssh/authorized_keys'"
+check "apply: root authorized_keys removed (REMOVE_ROOT_AUTHORIZED_KEYS=1)" "[ ! -e '$FX/root/.ssh/authorized_keys' ]"
 check "apply: KEYS: ssh_host_ed25519_key kept" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key' ]"
 check "apply: KEYS: ssh_host_ed25519_key.pub kept" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key.pub' ]"
 check "apply: .bash_profile untouched" "grep -q profile '$FX/root/.bash_profile'"
 check "apply: /root/run removed after success (self-removal)" "[ ! -e '$FX/root/run' ]"
 check "apply: journald, rsyslog stopped and audit disabled" "grep -q 'systemctl stop rsyslog' '$LOG' && grep -q 'systemctl stop systemd-journald.service' '$LOG' && grep -q 'auditctl -e 0' '$LOG'"
-check "apply: no command touches authorized_keys" "! grep -q 'authorized_keys' '$LOG'"
 check "apply: no command touches ssh_host" "! grep -q 'ssh_host' '$LOG'"
 
 echo "== Repeat apply (idempotence)"
 out="$(run_script --apply 2>&1)"; rc=$?
 check "repeat apply: exit code 0" "[ $rc -eq 0 ]"
-check "repeat apply: keys still present" "[ -s '$FX/root/.ssh/authorized_keys' ] && [ -s '$FX/etc/ssh/ssh_host_ed25519_key' ]"
+check "repeat apply: SSH host keys still present" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key' ]"
 
 echo "== Failing command gives exit code 1"
 build_fixture
