@@ -1,0 +1,166 @@
+#!/bin/bash
+# Golden image preparation for AlmaLinux 10.
+#
+# Without arguments: dry-run, prints what would be done, changes nothing.
+# Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
+# Help:              bash /root/run/prepare-golden-image.sh --help
+#
+# Keys are NEVER removed:
+#   - /root/.ssh/authorized_keys
+#   - /etc/ssh/ssh_host_* (SSH host keys)
+# Also not changed: PermitRootLogin, PasswordAuthentication, one-context,
+# the CONTEXT ISO and the hostname. Those decisions are made separately.
+#
+# Order: journal and daemons -> logs -> temp files -> artifacts ->
+# network/entropy traces -> machine-id -> root shell history (last).
+# Exit code with --apply: 0 if no errors, 1 if any command failed.
+# After a successful cleanup the script removes itself and /root/run (REMOVE_SELF=1).
+# A copy of this script is kept on the development host.
+
+set -u
+set -o pipefail
+
+# Settings (1 = do it, 0 = skip)
+REMOVE_CIS_AUDIT=1      # remove /root/cis-audit (OpenSCAP reports and scripts)
+CLEAN_NM_PROFILE=1      # remove the enp3s0 NetworkManager profile (static host IP)
+CLEAN_AIDE_DB=1         # remove the AIDE database (reinitialise on clones)
+REMOVE_SELF=1           # after a successful cleanup remove this script and /root/run
+
+APPLY=0
+for arg in "$@"; do
+    case "$arg" in
+        --apply)    APPLY=1 ;;
+        -h|--help)  sed -n '2,14p' "$0"; exit 0 ;;
+        *)          echo "Unknown argument: $arg (expected --apply or --help)" >&2
+                    exit 2 ;;
+    esac
+done
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Must run as root" >&2
+    exit 1
+fi
+
+FAILED=0
+
+step() { echo; echo "== $*"; }
+
+# act: in dry-run prints the command; with --apply runs it and counts failures.
+act() {
+    if [ "$APPLY" -eq 1 ]; then
+        echo "+ $1"
+        if ! bash -c "$1"; then
+            echo "  ! ERROR: $1"
+            FAILED=$((FAILED + 1))
+        fi
+    else
+        echo "  [dry-run] $1"
+    fi
+}
+
+# skip_if: runs the action only if the component is present. A missing component
+# is skipped (not an error). A real failure of a command that should work counts as an error.
+skip_if() {  # $1 = presence check, $2 = description, $3 = command
+    if bash -c "$1" >/dev/null 2>&1; then
+        act "$3"
+    else
+        echo "  - skipped (not present): $2"
+    fi
+}
+
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN)"
+
+# ---------------------------------------------------------------
+step "0. Sessions and keys (read-only, keys are not touched)"
+if command -v who >/dev/null 2>&1; then who; else echo "  - who not available, skipped"; fi
+echo "  authorized_keys: $(wc -l < /root/.ssh/authorized_keys 2>/dev/null || echo none) lines (not touched)"
+echo "  ssh host keys: $(ls /etc/ssh/ssh_host_* 2>/dev/null | wc -l) files (not touched)"
+
+# ---------------------------------------------------------------
+step "1. journald: rotate and drop archives"
+skip_if 'command -v journalctl' 'journalctl' 'journalctl --rotate'
+skip_if 'command -v journalctl' 'journalctl' 'journalctl --vacuum-time=1s'
+
+# ---------------------------------------------------------------
+step "2. Stop daemons that keep log files open"
+skip_if 'command -v auditctl' 'auditd (auditctl)' 'auditctl -e 0'
+skip_if 'systemctl cat rsyslog.service' 'rsyslog' 'systemctl stop rsyslog'
+skip_if 'systemctl cat systemd-journald.service' 'systemd-journald' 'systemctl stop systemd-journald.service systemd-journald.socket systemd-journald-dev-log.socket systemd-journald-audit.socket'
+
+# ---------------------------------------------------------------
+step "3. Journal directories (after journald is stopped)"
+act 'rm -rf /var/log/journal/*'
+act 'rm -rf /run/log/journal/*'
+
+# ---------------------------------------------------------------
+step "4. /var/log: archives removed, other files truncated"
+# Dated (messages-20261226), numbered (.1) and compressed archives
+act 'find /var/log -type f \( -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -regex ".*\.[0-9]+$" -o -name "*-20[0-9][0-9][01][0-9][0-3][0-9]*" \) -delete'
+act 'rm -rf /var/log/anaconda'
+act 'find /var/log -type f -exec truncate -s 0 {} +'
+
+# ---------------------------------------------------------------
+step "5. Temporary files"
+act 'rm -rf /tmp/oscap.* /var/tmp/oscap.*'
+# X/ICE/font sockets and systemd-private directories are kept: running services need them
+act 'for d in /tmp /var/tmp; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 ! -name "systemd-private-*" ! -name ".*-unix" ! -name "lost+found" -exec rm -rf {} +; done; true'
+
+# ---------------------------------------------------------------
+step "6. Installation and root session artifacts"
+act 'rm -f /root/anaconda-ks.cfg /root/one-context-*.rpm'
+act 'rm -f /root/.viminfo /root/.lesshst /root/.wget-hsts'
+if [ "$REMOVE_CIS_AUDIT" -eq 1 ]; then
+    act 'rm -rf /root/cis-audit'
+fi
+act 'for d in /root /home; do [ -d "$d" ] && find "$d" -maxdepth 2 \( -name ".bash_history" -o -name ".python_history" -o -name ".mysql_history" -o -name ".psql_history" -o -name ".viminfo" -o -name ".lesshst" \) -exec rm -f {} +; done; true'
+
+# ---------------------------------------------------------------
+step "7. Network, entropy and cache traces"
+act 'rm -f /var/lib/systemd/random-seed'
+act 'rm -f /var/lib/NetworkManager/seen-bssids /var/lib/NetworkManager/timestamps'
+if [ "$CLEAN_NM_PROFILE" -eq 1 ]; then
+    act 'rm -f /etc/NetworkManager/system-connections/enp3s0.nmconnection'
+fi
+skip_if 'command -v dnf' 'dnf' 'dnf clean all'
+if [ "$CLEAN_AIDE_DB" -eq 1 ]; then
+    act 'rm -f /var/lib/aide/aide.db.gz /var/lib/aide/aide.db.new.gz'
+fi
+
+# ---------------------------------------------------------------
+step "8. Machine ID (systemd creates a new one on first boot)"
+act ': > /etc/machine-id'
+act 'rm -f /var/lib/dbus/machine-id'
+
+# ---------------------------------------------------------------
+step "9. Last: current root shell history"
+act ': > /root/.bash_history'
+echo "  Before exiting run: history -c"
+
+if [ "$REMOVE_SELF" -eq 1 ]; then
+    step "10. Self-removal: this script and /root/run"
+    if [ "$APPLY" -eq 0 ]; then
+        act 'rm -rf /root/run'
+    elif [ "$FAILED" -eq 0 ]; then
+        act 'rm -rf /root/run'
+    else
+        echo "  Errors occurred: script NOT removed, it can be run again"
+    fi
+fi
+
+echo
+echo "Not touched (keys and decisions):"
+echo "  - /root/.ssh/authorized_keys and /etc/ssh/ssh_host_*"
+echo "  - PermitRootLogin, PasswordAuthentication (sshd)"
+echo "  - one-context and the CONTEXT ISO, hostname"
+echo
+
+if [ "$APPLY" -eq 1 ]; then
+    if [ "$FAILED" -gt 0 ]; then
+        echo "Finished with errors: $FAILED. Check the output above."
+        exit 1
+    fi
+    echo "Done, no errors. Verify, then log out."
+else
+    echo "This was a dry-run, nothing was changed. To clean up: bash /root/run/prepare-golden-image.sh --apply"
+fi
+exit 0
