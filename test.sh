@@ -10,6 +10,7 @@ W="$(mktemp -d "$HERE/work.XXXX")"
 FX="$W/fx"
 BIN="$W/bin"
 LOG="$W/stublog"
+RUNSCRIPT="$FX/root/run/prepare-golden-image.sh"  # run from inside /root/run, like on the VM
 PASS=0
 FAIL=0
 
@@ -82,13 +83,16 @@ STUB
 
 # Rewrites absolute paths in the script to the fixture and bypasses the root check.
 make_script() {
+    mkdir -p "$(dirname "$RUNSCRIPT")"
     sed -e 's#if \[ "$(id -u)" -ne 0 \]#if false#' \
         -e 's#\(^\|[^A-Za-z0-9_./$-]\)/\(var\|root\|etc\|tmp\|home\|run\|boot\)\b#\1'"$FX"'/\2#g' \
-        "$SRC" > "$W/prepare.sh"
+        "$SRC" > "$RUNSCRIPT.tmp"
+    mv "$RUNSCRIPT.tmp" "$RUNSCRIPT"
+    chmod 700 "$RUNSCRIPT"
 }
 
 run_script() {  # $@ = script arguments
-    PATH="$BIN:$PATH" bash "$W/prepare.sh" "$@"
+    PATH="$BIN:$PATH" bash "$RUNSCRIPT" "$@"
 }
 
 snapshot() { (cd "$FX" && find . -exec stat -c '%n %s %F' {} + | sort; find . -type f -exec md5sum {} + | sort); }
@@ -155,11 +159,13 @@ check "apply: root authorized_keys removed (REMOVE_ROOT_AUTHORIZED_KEYS=1)" "[ !
 check "apply: KEYS: ssh_host_ed25519_key kept" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key' ]"
 check "apply: KEYS: ssh_host_ed25519_key.pub kept" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key.pub' ]"
 check "apply: .bash_profile untouched" "grep -q profile '$FX/root/.bash_profile'"
+check "apply: exit code 0 after self-removal (bash survives deleting its own file)" "[ $rc -eq 0 ]"
 check "apply: /root/run removed after success (self-removal)" "[ ! -e '$FX/root/run' ]"
 check "apply: journald, rsyslog stopped and audit disabled" "grep -q 'systemctl stop rsyslog' '$LOG' && grep -q 'systemctl stop systemd-journald.service' '$LOG' && grep -q 'auditctl -e 0' '$LOG'"
 check "apply: no command touches ssh_host" "! grep -q 'ssh_host' '$LOG'"
 
-echo "== Repeat apply (idempotence)"
+echo "== Repeat apply (idempotence; script is copied back, as an operator would)"
+make_script
 out="$(run_script --apply 2>&1)"; rc=$?
 check "repeat apply: exit code 0" "[ $rc -eq 0 ]"
 check "repeat apply: SSH host keys still present" "[ -s '$FX/etc/ssh/ssh_host_ed25519_key' ]"
@@ -180,7 +186,7 @@ rm -rf "$MBIN"; mkdir -p "$MBIN"
 for cmd in journalctl who; do printf '#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' "$cmd" "$LOG" > "$MBIN/$cmd"; chmod +x "$MBIN/$cmd"; done
 printf '#!/bin/bash\necho "systemctl $*" >> "%s"\nif [ "$1" = cat ] && [ "$2" = rsyslog.service ]; then exit 1; fi\nexit 0\n' "$LOG" > "$MBIN/systemctl"; chmod +x "$MBIN/systemctl"
 : > "$LOG"
-out="$(PATH="$MBIN:/usr/bin:/bin" bash "$W/prepare.sh" --apply 2>&1)"; rc=$?
+out="$(PATH="$MBIN:/usr/bin:/bin" bash "$RUNSCRIPT" --apply 2>&1)"; rc=$?
 check "missing components: exit code 0" "[ $rc -eq 0 ]"
 check "missing components: auditd skipped with message" "echo \"\$out\" | grep -q 'skipped (not present): auditd'"
 check "missing components: rsyslog skipped with message" "echo \"\$out\" | grep -q 'skipped (not present): rsyslog'"

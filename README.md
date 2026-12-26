@@ -60,7 +60,7 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=57 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=58 FAIL=0
 ```
 
 ## Not covered

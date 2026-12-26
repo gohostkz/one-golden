@@ -7,7 +7,7 @@ what gets removed are in the [README](README.md).
 
 ```bash
 git clone git@github.com:gohostkz/one-golden.git && cd one-golden
-bash test.sh                # expects TOTAL: PASS=57 FAIL=0
+bash test.sh                # expects TOTAL: PASS=58 FAIL=0
 shellcheck prepare-golden-image.sh test.sh
 ```
 
