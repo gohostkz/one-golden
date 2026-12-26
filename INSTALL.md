@@ -7,7 +7,7 @@ what gets removed are in the [README](README.md).
 
 ```bash
 git clone git@github.com:gohostkz/one-golden.git && cd one-golden
-bash test.sh                # expects TOTAL: PASS=58 FAIL=0
+bash test.sh                # expects TOTAL: PASS=65 FAIL=0
 shellcheck prepare-golden-image.sh test.sh
 ```
 
@@ -36,7 +36,7 @@ Disable history saving first, so bash does not write the old history back on exi
 ```bash
 unset HISTFILE
 bash /root/run/prepare-golden-image.sh --apply
-echo $?      # 0 = clean, 1 = errors, script kept for a re-run
+echo $?      # 0 = clean and verified, 1 = errors or FAIL lines, script kept for a re-run
 ```
 
 Stay in this session for step 5: history is not written while `HISTFILE` is unset.

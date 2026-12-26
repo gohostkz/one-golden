@@ -1,6 +1,6 @@
 # one-golden
 
-Version 1.2.0.
+Version 1.3.0.
 
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
 traces of the machine it ran on, and it removes itself afterwards.
@@ -20,7 +20,7 @@ traces of the machine it ran on, and it removes itself afterwards.
 | Package history | dnf history database (`/var/lib/dnf/history.sqlite*`); rpmdb is kept |
 | Root access | `/root/.ssh/authorized_keys` (clones get their key from the context) |
 | Network and cache | NetworkManager state and `enp3s0` profile, dnf cache, AIDE database |
-| Itself | the script and `/root/run`, only after a run with no errors |
+| Itself | the script and `/root/run`, only after a run with no errors and all checks passed |
 
 ## What it keeps
 
@@ -52,7 +52,8 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 | Situation | Result |
 |-----------|--------|
 | No arguments | Dry-run, prints the plan, changes nothing |
-| `--apply` succeeds | Exit 0, script removed |
+| `--apply` succeeds and verification passes | Exit 0, script removed |
+| Verification finds a leftover (e.g. `/etc/shadow-` recreated) | `FAIL` line, exit 1, script kept |
 | A command fails | Exit 1, script kept for a re-run |
 | A component is missing (`auditctl`, `dnf`, `rsyslog`, journald) | Step skipped, not an error |
 | Unknown argument | Exit 2 |
@@ -60,7 +61,7 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=58 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=65 FAIL=0
 ```
 
 ## Not covered
