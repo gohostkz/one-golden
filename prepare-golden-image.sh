@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.2.0.
+# Golden image preparation for AlmaLinux 10. Version 1.3.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -42,6 +42,7 @@ if [ "$(id -u)" -ne 0 ]; then
 fi
 
 FAILED=0
+VERIFY_FAILED=0
 
 step() { echo; echo "== $*"; }
 
@@ -68,7 +69,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.2.0)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.3.0)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -144,14 +145,53 @@ step "10. Last: current root shell history"
 act ': > /root/.bash_history'
 echo "  Before exiting run: history -c"
 
+# ---------------------------------------------------------------
+step "11. Verification: every item is checked after cleanup"
+# verify: in dry-run only lists the check; with --apply runs it and counts mismatches.
+verify() {  # $1 = description, $2 = test expression
+    if [ "$APPLY" -eq 0 ]; then
+        echo "  [dry-run] check: $1"
+    elif bash -c "$2" >/dev/null 2>&1; then
+        echo "  PASS  $1"
+    else
+        echo "  FAIL  $1"
+        VERIFY_FAILED=$((VERIFY_FAILED + 1))
+    fi
+}
+
+verify "root shell history is empty"        '[ -f /root/.bash_history ] && [ ! -s /root/.bash_history ]'
+verify "machine-id is empty"                '[ ! -s /etc/machine-id ]'
+verify "D-Bus machine-id is absent"         '[ ! -e /var/lib/dbus/machine-id ]'
+verify "journal directories are empty"      '[ -z "$(ls -A /var/log/journal 2>/dev/null)" ] && [ -z "$(ls -A /run/log/journal 2>/dev/null)" ]'
+verify "wtmp, btmp, lastlog are empty"      '[ ! -s /var/log/wtmp ] && [ ! -s /var/log/btmp ] && [ ! -s /var/log/lastlog ]'
+verify "messages, secure are empty"         '[ ! -s /var/log/messages ] && [ ! -s /var/log/secure ]'
+verify "audit.log is empty"                 '[ ! -s /var/log/audit/audit.log ]'
+verify "/etc/shadow- is absent"             '[ ! -e /etc/shadow- ]'
+verify "dnf history database is absent"     '! ls /var/lib/dnf/history.sqlite* >/dev/null 2>&1'
+verify "random-seed is absent"              '[ ! -e /var/lib/systemd/random-seed ]'
+verify "temporary oscap files are absent"   '! ls -d /tmp/oscap.* /var/tmp/oscap.* >/dev/null 2>&1'
+verify "SSH host keys are present (kept)"   'ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
+if [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 1 ]; then
+    verify "root authorized_keys is absent" '[ ! -e /root/.ssh/authorized_keys ]'
+fi
+if [ "$CLEAN_NM_PROFILE" -eq 1 ]; then
+    verify "NetworkManager static profile is absent" '[ ! -e /etc/NetworkManager/system-connections/enp3s0.nmconnection ]'
+fi
+if [ "$CLEAN_AIDE_DB" -eq 1 ]; then
+    verify "AIDE database is absent"        '[ ! -e /var/lib/aide/aide.db.gz ] && [ ! -e /var/lib/aide/aide.db.new.gz ]'
+fi
+if [ "$REMOVE_CIS_AUDIT" -eq 1 ]; then
+    verify "/root/cis-audit is absent"      '[ ! -e /root/cis-audit ]'
+fi
+
 if [ "$REMOVE_SELF" -eq 1 ]; then
-    step "11. Self-removal: this script and /root/run"
+    step "12. Self-removal: this script and /root/run"
     if [ "$APPLY" -eq 0 ]; then
         act 'rm -rf /root/run'
-    elif [ "$FAILED" -eq 0 ]; then
+    elif [ "$FAILED" -eq 0 ] && [ "$VERIFY_FAILED" -eq 0 ]; then
         act 'rm -rf /root/run'
     else
-        echo "  Errors occurred: script NOT removed, it can be run again"
+        echo "  Errors or verification FAILs: script NOT removed, fix and run again"
     fi
 fi
 
@@ -163,8 +203,8 @@ echo "  - one-context and the CONTEXT ISO, hostname"
 echo
 
 if [ "$APPLY" -eq 1 ]; then
-    if [ "$FAILED" -gt 0 ]; then
-        echo "Finished with errors: $FAILED. Check the output above."
+    if [ "$FAILED" -gt 0 ] || [ "$VERIFY_FAILED" -gt 0 ]; then
+        echo "Finished with $FAILED error(s) and $VERIFY_FAILED verification FAIL(s). Check the output above."
         exit 1
     fi
     echo "Done, no errors. Verify, then log out."

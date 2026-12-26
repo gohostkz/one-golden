@@ -194,6 +194,31 @@ check "missing components: no errors reported" "! echo \"\$out\" | grep -q 'ERRO
 check "missing components: cleanup still done (machine-id emptied)" "[ ! -s '$FX/etc/machine-id' ]"
 check "missing components: script self-removed" "[ ! -e '$FX/root/run' ]"
 
+echo "== Verification step"
+build_fixture
+make_script
+out="$(run_script --apply 2>&1)"; rc=$?
+check "verification: no FAIL lines on clean run" "! echo \"\$out\" | grep -q '  FAIL  '"
+check "verification: prints PASS lines" "echo \"\$out\" | grep -q '  PASS  shadow-\\|  PASS  .*shadow'"
+check "verification: clean run exit 0" "[ $rc -eq 0 ]"
+
+echo "== Verification catches a file recreated during the run"
+build_fixture
+make_script
+# dnf stub recreates /etc/shadow- after cleanup started, as one-context does on boot
+cat > "$BIN/dnf" <<STUB
+#!/bin/bash
+echo "dnf \$*" >> "$LOG"
+echo "pw" > "$FX/etc/shadow-"
+exit 0
+STUB
+chmod +x "$BIN/dnf"
+out="$(run_script --apply 2>&1)"; rc=$?
+check "recreated shadow-: exit code 1" "[ $rc -eq 1 ]"
+check "recreated shadow-: FAIL reported for shadow-" "echo \"\$out\" | grep -q '  FAIL  .*shadow- is absent'"
+check "recreated shadow-: script kept in /root/run" "[ -d '$FX/root/run' ]"
+check "recreated shadow-: reported as verification failure" "echo \"\$out\" | grep -q 'verification FAIL'"
+
 echo
 echo "TOTAL: PASS=$PASS FAIL=$FAIL"
 rm -rf "$W"
