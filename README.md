@@ -1,5 +1,7 @@
 # one-golden
 
+Version 1.0.0.
+
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
 traces of the machine it ran on, and it removes itself afterwards.
 

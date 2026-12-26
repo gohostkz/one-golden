@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10.
+# Golden image preparation for AlmaLinux 10. Version 1.0.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -30,7 +30,7 @@ APPLY=0
 for arg in "$@"; do
     case "$arg" in
         --apply)    APPLY=1 ;;
-        -h|--help)  sed -n '2,14p' "$0"; exit 0 ;;
+        -h|--help)  sed -n '2,/^$/p' "$0"; exit 0 ;;
         *)          echo "Unknown argument: $arg (expected --apply or --help)" >&2
                     exit 2 ;;
     esac
@@ -68,7 +68,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.0.0)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -103,7 +103,7 @@ act 'find /var/log -type f -exec truncate -s 0 {} +'
 step "5. Temporary files"
 act 'rm -rf /tmp/oscap.* /var/tmp/oscap.*'
 # X/ICE/font sockets and systemd-private directories are kept: running services need them
-act 'for d in /tmp /var/tmp; do [ -d "$d" ] && find "$d" -mindepth 1 -maxdepth 1 ! -name "systemd-private-*" ! -name ".*-unix" ! -name "lost+found" -exec rm -rf {} +; done; true'
+act 'for d in /tmp /var/tmp; do [ -d "$d" ] || continue; find "$d" -mindepth 1 -maxdepth 1 ! -name "systemd-private-*" ! -name ".*-unix" ! -name "lost+found" -exec rm -rf {} + || exit 1; done'
 
 # ---------------------------------------------------------------
 step "6. Installation and root session artifacts"
@@ -112,7 +112,7 @@ act 'rm -f /root/.viminfo /root/.lesshst /root/.wget-hsts'
 if [ "$REMOVE_CIS_AUDIT" -eq 1 ]; then
     act 'rm -rf /root/cis-audit'
 fi
-act 'for d in /root /home; do [ -d "$d" ] && find "$d" -maxdepth 2 \( -name ".bash_history" -o -name ".python_history" -o -name ".mysql_history" -o -name ".psql_history" -o -name ".viminfo" -o -name ".lesshst" \) -exec rm -f {} +; done; true'
+act 'for d in /root /home; do [ -d "$d" ] || continue; find "$d" -maxdepth 2 \( -name ".bash_history" -o -name ".python_history" -o -name ".mysql_history" -o -name ".psql_history" -o -name ".viminfo" -o -name ".lesshst" \) -exec rm -f {} + || exit 1; done'
 
 # ---------------------------------------------------------------
 step "7. Network, entropy and cache traces"

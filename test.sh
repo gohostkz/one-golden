@@ -57,7 +57,7 @@ build_fixture() {
     echo "bssid" > "$FX"/var/lib/NetworkManager/seen-bssids
     echo "mid-dbus" > "$FX"/var/lib/dbus/machine-id
     echo "nm" > "$FX"/etc/NetworkManager/system-connections/enp3s0.nmconnection
-    echo "9f48feaf29ee4ba09bbec016b7ecbfba" > "$FX"/etc/machine-id
+    echo "0123456789abcdef0123456789abcdef" > "$FX"/etc/machine-id
     echo "cache" > "$FX"/var/cache/dnf/x
 
     mkdir -p "$BIN"

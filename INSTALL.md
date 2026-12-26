@@ -37,8 +37,9 @@ Disable history saving first, so bash does not write the old history back on exi
 unset HISTFILE
 bash /root/run/prepare-golden-image.sh --apply
 echo $?      # 0 = clean, 1 = errors, script kept for a re-run
-exit
 ```
+
+Stay in this session for step 5: history is not written while `HISTFILE` is unset.
 
 Logging out still writes login records (`wtmp`, `lastlog`, `secure`, audit)
 after the cleanup. To remove them too, clean the disk offline from another VM
