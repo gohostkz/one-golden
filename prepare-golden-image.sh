@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.4.1.
+# Golden image preparation for AlmaLinux 10. Version 1.4.2.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -71,7 +71,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.4.1)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.4.2)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -173,6 +173,12 @@ verify "dnf history database is absent"     '! ls /var/lib/dnf/history.sqlite* >
 verify "random-seed is absent"              '[ ! -e /var/lib/systemd/random-seed ]'
 verify "temporary oscap files are absent"   '! ls -d /tmp/oscap.* /var/tmp/oscap.* >/dev/null 2>&1'
 verify "SSH host keys are present (kept)"   'ls /etc/ssh/ssh_host_*_key >/dev/null 2>&1'
+verify "rotated and dated log archives are absent" '! find /var/log -type f \( -name "*.gz" -o -name "*.xz" -o -name "*.bz2" -o -regex ".*\.[0-9]+$" -o -name "*-20[0-9][0-9][01][0-9][0-3][0-9]*" \) 2>/dev/null | grep -q .'
+verify "/var/log/anaconda is absent"        '[ ! -e /var/log/anaconda ]'
+verify "install artifacts are absent"       '[ ! -e /root/anaconda-ks.cfg ] && ! ls /root/one-context-*.rpm >/dev/null 2>&1'
+verify "root editor and pager traces absent" '[ ! -e /root/.viminfo ] && [ ! -e /root/.lesshst ] && [ ! -e /root/.wget-hsts ]'
+verify "no non-empty shell or tool history in /root or /home" '! find /root /home -maxdepth 2 \( -name ".bash_history" -o -name ".python_history" -o -name ".mysql_history" -o -name ".psql_history" -o -name ".viminfo" -o -name ".lesshst" \) ! -empty 2>/dev/null | grep -q .'
+verify "NetworkManager seen-bssids and timestamps absent" '[ ! -e /var/lib/NetworkManager/seen-bssids ] && [ ! -e /var/lib/NetworkManager/timestamps ]'
 if [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 1 ]; then
     verify "root authorized_keys is absent" '[ ! -e /root/.ssh/authorized_keys ]'
 fi
@@ -227,5 +233,11 @@ if [ "$APPLY" -eq 1 ] && [ "$FAILED" -eq 0 ] && [ "$VERIFY_FAILED" -eq 0 ]; then
     fi
 elif [ "$APPLY" -eq 0 ] && [ "$POWEROFF" -eq 1 ]; then
     echo "  [dry-run] a successful --apply would run: poweroff; history -c (use --no-poweroff to skip)"
+fi
+# A failed poweroff (or history clear) is an error, not a success.
+if [ "$FAILED" -gt 0 ] || [ "$VERIFY_FAILED" -gt 0 ]; then
+    echo "Finished with $FAILED error(s) and $VERIFY_FAILED verification FAIL(s)."
+    echo "If power off failed: the cleanup is done, power off the VM manually. Do not boot it again."
+    exit 1
 fi
 exit 0

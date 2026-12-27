@@ -244,6 +244,16 @@ out="$(run_script 2>&1)"
 check "poweroff: dry-run never powers off" "! grep -q '^poweroff' '$LOG'"
 check "poweroff: dry-run mentions the planned poweroff" "echo \"\$out\" | grep -q 'would run: poweroff; history -c'"
 
+echo "== Failing poweroff is an error"
+build_fixture
+make_script
+printf '#!/bin/bash\necho "poweroff $*" >> "%s"\nexit 1\n' "$LOG" > "$BIN/poweroff"; chmod +x "$BIN/poweroff"
+: > "$LOG"
+out="$(run_script --apply 2>&1)"; rc=$?
+check "failing poweroff: exit code 1" "[ $rc -eq 1 ]"
+check "failing poweroff: error reported" "echo \"\$out\" | grep -q 'ERROR: poweroff'"
+check "failing poweroff: cleanup verified, script already removed (power off manually)" "[ ! -e '$FX/root/run' ]"
+
 echo
 echo "TOTAL: PASS=$PASS FAIL=$FAIL"
 rm -rf "$W"

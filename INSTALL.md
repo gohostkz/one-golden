@@ -7,7 +7,7 @@ what gets removed are in the [README](README.md).
 
 ```bash
 git clone git@github.com:gohostkz/one-golden.git && cd one-golden
-bash test.sh                # expects TOTAL: PASS=72 FAIL=0
+bash test.sh                # expects TOTAL: PASS=75 FAIL=0
 shellcheck prepare-golden-image.sh test.sh
 ```
 
@@ -40,8 +40,8 @@ bash /root/run/prepare-golden-image.sh --apply
 echo $?      # never reached when the VM powers off (see below)
 ```
 
-After a clean, verified run the script clears the history, removes itself and
-powers the VM off. Exit codes: `0` = clean and verified, `1` = errors or FAIL
+After a clean, verified run the script removes itself, powers the VM off, and
+clears the history last. Exit codes: `0` = clean and verified, `1` = errors or FAIL
 lines (the VM stays on, the script stays in `/root/run`).
 
 To check the result by hand before power-off, add `--no-poweroff`, check, then run `poweroff`:
