@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.4.0.
+# Golden image preparation for AlmaLinux 10. Version 1.4.1.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -71,7 +71,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.4.0)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.4.1)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -214,18 +214,18 @@ else
     echo "This was a dry-run, nothing was changed. To clean up: bash /root/run/prepare-golden-image.sh --apply"
 fi
 
-# Power off last. Only after a clean, verified --apply run; history is cleared first.
+# Power off, then clear history as the very last action. Only after a clean, verified --apply run.
 # history -c affects only this child shell; the real guard is 'unset HISTFILE' in the
 # operator's session (see INSTALL.md).
 if [ "$APPLY" -eq 1 ] && [ "$FAILED" -eq 0 ] && [ "$VERIFY_FAILED" -eq 0 ]; then
     if [ "$POWEROFF" -eq 1 ]; then
         step "13. Power off"
-        act 'history -c'
         act 'poweroff'
+        act 'history -c'
     else
         echo "Power off skipped (--no-poweroff). Power off the VM manually before imaging."
     fi
 elif [ "$APPLY" -eq 0 ] && [ "$POWEROFF" -eq 1 ]; then
-    echo "  [dry-run] a successful --apply would run: history -c; poweroff (use --no-poweroff to skip)"
+    echo "  [dry-run] a successful --apply would run: poweroff; history -c (use --no-poweroff to skip)"
 fi
 exit 0

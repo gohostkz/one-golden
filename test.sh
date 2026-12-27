@@ -242,7 +242,7 @@ make_script
 : > "$LOG"
 out="$(run_script 2>&1)"
 check "poweroff: dry-run never powers off" "! grep -q '^poweroff' '$LOG'"
-check "poweroff: dry-run mentions the planned poweroff" "echo \"\$out\" | grep -q 'would run: history -c; poweroff'"
+check "poweroff: dry-run mentions the planned poweroff" "echo \"\$out\" | grep -q 'would run: poweroff; history -c'"
 
 echo
 echo "TOTAL: PASS=$PASS FAIL=$FAIL"
