@@ -69,7 +69,7 @@ build_fixture() {
     echo "rpmdb" > "$FX"/var/lib/dnf/rpmdb-marker
 
     mkdir -p "$BIN"
-    for cmd in systemctl journalctl auditctl dnf who; do
+    for cmd in systemctl journalctl auditctl dnf who poweroff; do
         cat > "$BIN/$cmd" <<STUB
 #!/bin/bash
 echo "$cmd \$*" >> "$LOG"
@@ -183,7 +183,7 @@ build_fixture
 make_script
 MBIN="$W/minbin"
 rm -rf "$MBIN"; mkdir -p "$MBIN"
-for cmd in journalctl who; do printf '#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' "$cmd" "$LOG" > "$MBIN/$cmd"; chmod +x "$MBIN/$cmd"; done
+for cmd in journalctl who poweroff; do printf '#!/bin/bash\necho "%s $*" >> "%s"\nexit 0\n' "$cmd" "$LOG" > "$MBIN/$cmd"; chmod +x "$MBIN/$cmd"; done
 printf '#!/bin/bash\necho "systemctl $*" >> "%s"\nif [ "$1" = cat ] && [ "$2" = rsyslog.service ]; then exit 1; fi\nexit 0\n' "$LOG" > "$MBIN/systemctl"; chmod +x "$MBIN/systemctl"
 : > "$LOG"
 out="$(PATH="$MBIN:/usr/bin:/bin" bash "$RUNSCRIPT" --apply 2>&1)"; rc=$?
@@ -218,6 +218,31 @@ check "recreated shadow-: exit code 1" "[ $rc -eq 1 ]"
 check "recreated shadow-: FAIL reported for shadow-" "echo \"\$out\" | grep -q '  FAIL  .*shadow- is absent'"
 check "recreated shadow-: script kept in /root/run" "[ -d '$FX/root/run' ]"
 check "recreated shadow-: reported as verification failure" "echo \"\$out\" | grep -q 'verification FAIL'"
+
+echo "== Power off"
+build_fixture
+make_script
+: > "$LOG"
+out="$(run_script --apply 2>&1)"; rc=$?
+check "poweroff: default --apply powers off after success" "grep -q '^poweroff' '$LOG'"
+check "poweroff: exit code 0 on success" "[ $rc -eq 0 ]"
+build_fixture
+make_script
+: > "$LOG"
+out="$(run_script --apply --no-poweroff 2>&1)"; rc=$?
+check "poweroff: --no-poweroff does not power off" "! grep -q '^poweroff' '$LOG'"
+check "poweroff: --no-poweroff still exits 0 and prints skip note" "[ $rc -eq 0 ] && echo \"\$out\" | grep -q 'Power off skipped'"
+build_fixture
+make_script
+: > "$LOG"
+out="$(STUB_FAIL=systemctl run_script --apply 2>&1)"; rc=$?
+check "poweroff: not run after a failed step" "! grep -q '^poweroff' '$LOG'"
+build_fixture
+make_script
+: > "$LOG"
+out="$(run_script 2>&1)"
+check "poweroff: dry-run never powers off" "! grep -q '^poweroff' '$LOG'"
+check "poweroff: dry-run mentions the planned poweroff" "echo \"\$out\" | grep -q 'would run: history -c; poweroff'"
 
 echo
 echo "TOTAL: PASS=$PASS FAIL=$FAIL"

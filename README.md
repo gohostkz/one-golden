@@ -1,6 +1,6 @@
 # one-golden
 
-Version 1.3.0.
+Version 1.4.0.
 
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
 traces of the machine it ran on, and it removes itself afterwards.
@@ -46,13 +46,14 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 | `CLEAN_AIDE_DB` | `1` | Remove the AIDE database |
 | `REMOVE_SELF` | `1` | Remove the script after a clean run |
 | `REMOVE_ROOT_AUTHORIZED_KEYS` | `1` | Remove `/root/.ssh/authorized_keys` |
+| `POWEROFF` | `1` | Power off after a clean, verified run (`--no-poweroff` sets it to 0) |
 
 ## Behaviour
 
 | Situation | Result |
 |-----------|--------|
 | No arguments | Dry-run, prints the plan, changes nothing |
-| `--apply` succeeds and verification passes | Exit 0, script removed |
+| `--apply` succeeds and verification passes | Clears history, removes script, powers off |
 | Verification finds a leftover (e.g. `/etc/shadow-` recreated) | `FAIL` line, exit 1, script kept |
 | A command fails | Exit 1, script kept for a re-run |
 | A component is missing (`auditctl`, `dnf`, `rsyslog`, journald) | Step skipped, not an error |
@@ -61,7 +62,7 @@ Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=65 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=72 FAIL=0
 ```
 
 ## Not covered

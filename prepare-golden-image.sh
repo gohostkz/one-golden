@@ -1,5 +1,5 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.3.0.
+# Golden image preparation for AlmaLinux 10. Version 1.4.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
@@ -25,11 +25,13 @@ CLEAN_NM_PROFILE=1      # remove the enp3s0 NetworkManager profile (static host 
 CLEAN_AIDE_DB=1         # remove the AIDE database (reinitialise on clones)
 REMOVE_SELF=1           # after a successful cleanup remove this script and /root/run
 REMOVE_ROOT_AUTHORIZED_KEYS=1  # remove /root/.ssh/authorized_keys
+POWEROFF=1              # power off after a clean, verified run (--no-poweroff sets 0)
 
 APPLY=0
 for arg in "$@"; do
     case "$arg" in
-        --apply)    APPLY=1 ;;
+        --apply)        APPLY=1 ;;
+        --no-poweroff)  POWEROFF=0 ;;
         -h|--help)  sed -n '2,/^$/p' "$0"; exit 0 ;;
         *)          echo "Unknown argument: $arg (expected --apply or --help)" >&2
                     exit 2 ;;
@@ -69,7 +71,7 @@ skip_if() {  # $1 = presence check, $2 = description, $3 = command
     fi
 }
 
-echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.3.0)"
+echo "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version 1.4.0)"
 
 # ---------------------------------------------------------------
 step "0. Sessions and keys (read-only, keys are not touched)"
@@ -207,8 +209,23 @@ if [ "$APPLY" -eq 1 ]; then
         echo "Finished with $FAILED error(s) and $VERIFY_FAILED verification FAIL(s). Check the output above."
         exit 1
     fi
-    echo "Done, no errors. Verify, then log out."
+    echo "Done, no errors and all checks passed."
 else
     echo "This was a dry-run, nothing was changed. To clean up: bash /root/run/prepare-golden-image.sh --apply"
+fi
+
+# Power off last. Only after a clean, verified --apply run; history is cleared first.
+# history -c affects only this child shell; the real guard is 'unset HISTFILE' in the
+# operator's session (see INSTALL.md).
+if [ "$APPLY" -eq 1 ] && [ "$FAILED" -eq 0 ] && [ "$VERIFY_FAILED" -eq 0 ]; then
+    if [ "$POWEROFF" -eq 1 ]; then
+        step "13. Power off"
+        act 'history -c'
+        act 'poweroff'
+    else
+        echo "Power off skipped (--no-poweroff). Power off the VM manually before imaging."
+    fi
+elif [ "$APPLY" -eq 0 ] && [ "$POWEROFF" -eq 1 ]; then
+    echo "  [dry-run] a successful --apply would run: history -c; poweroff (use --no-poweroff to skip)"
 fi
 exit 0

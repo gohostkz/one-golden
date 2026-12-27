@@ -7,7 +7,7 @@ what gets removed are in the [README](README.md).
 
 ```bash
 git clone git@github.com:gohostkz/one-golden.git && cd one-golden
-bash test.sh                # expects TOTAL: PASS=65 FAIL=0
+bash test.sh                # expects TOTAL: PASS=72 FAIL=0
 shellcheck prepare-golden-image.sh test.sh
 ```
 
@@ -29,32 +29,32 @@ bash /root/run/prepare-golden-image.sh      # dry-run, changes nothing
 
 Review the settings at the top of the script if you want to change them.
 
-## 4. Clean up
+## 4. Clean up and power off
 
-Disable history saving first, so bash does not write the old history back on exit:
+Run in an interactive root session. Disable history saving first, so bash does
+not write the old history back on exit:
 
 ```bash
 unset HISTFILE
 bash /root/run/prepare-golden-image.sh --apply
-echo $?      # 0 = clean and verified, 1 = errors or FAIL lines, script kept for a re-run
+echo $?      # never reached when the VM powers off (see below)
 ```
 
-Stay in this session for step 5: history is not written while `HISTFILE` is unset.
+After a clean, verified run the script clears the history, removes itself and
+powers the VM off. Exit codes: `0` = clean and verified, `1` = errors or FAIL
+lines (the VM stays on, the script stays in `/root/run`).
+
+To check the result by hand before power-off, add `--no-poweroff`, check, then run `poweroff`:
+
+```bash
+bash /root/run/prepare-golden-image.sh --apply --no-poweroff
+test ! -s /etc/machine-id && echo "machine-id empty"
+poweroff
+```
 
 Logging out still writes login records (`wtmp`, `lastlog`, `secure`, audit)
 after the cleanup. To remove them too, clean the disk offline from another VM
 or a rescue image.
-
-## 5. Check and shut down
-
-```bash
-test ! -e /root/run                          && echo "script removed"
-test ! -s /etc/machine-id                    && echo "machine-id empty"
-test ! -s /root/.bash_history                && echo "root history empty"
-test ! -e /root/.ssh/authorized_keys         && echo "authorized_keys removed"
-ls /etc/ssh/ssh_host_* >/dev/null            && echo "host keys kept"
-poweroff
-```
 
 Do not boot the VM again before imaging. Booting regenerates the machine ID and
 writes new logs.
