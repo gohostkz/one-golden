@@ -1,276 +1,199 @@
 # one-golden
 
-Version 1.5.0.
+Version 1.5.1.
 
 Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
-local users, SSH host keys and traces of the machine it ran on, and it removes itself afterwards.
+local users, SSH host keys and traces of the machine it ran on, then removes itself.
 
-- `prepare-golden-image.sh` — the cleanup script. Dry-run by default; `--apply` runs it.
-- `test.sh` — tests on a fake filesystem with stubbed commands. Does not touch the system.
-- [INSTALL.md](INSTALL.md) — how to install and run it.
+- `prepare-golden-image.sh` — cleanup script. Dry-run by default; `--apply` runs it.
+- `test.sh` — parallel tests on a fake filesystem with stubbed commands. Does not touch the system.
+- [INSTALL.md](INSTALL.md) — staging, run flow, manual checks and post-cleanup steps.
 - [CHANGELOG.md](CHANGELOG.md) — release history.
 
-**Warning.** `--apply` deletes accounts, home directories, SSH host keys and logs. Run it only on
-the VM that will become the golden image, from a direct root session (not `sudo`).
-
-**Read the "Known limits" section before the first run.** One of them changes what the
-finished image contains: `random-seed` is written again at poweroff. Another one is that the
-one-context check does not prove that clones get an SSH key.
+**Warning.** `--apply` deletes accounts, home directories, SSH host keys and logs. Run it only
+from a direct root session (not `sudo`) on the VM becoming the golden image. Read **Known limits**
+before the first run.
 
 ## Requirements and guarantees
 
-**Root must be reachable by SSH afterwards.** The pre-flight check runs on every `--apply`
-and on every dry-run when `/etc/passwd` is readable, even if `REMOVE_LOCAL_USERS=0`. With
-`--apply` it aborts with exit 1 and changes nothing if any of these hold:
+**Root SSH access.** The pre-flight check runs on every `--apply` and every dry-run when
+`/etc/passwd` is readable, even with `REMOVE_LOCAL_USERS=0`. With `--apply` it aborts with exit 1
+and changes nothing if any of these hold:
 
-- `root` is missing, is not UID 0, or has a non-login shell.
+- `root` is missing, is not UID 0, or has a non-login shell (an empty shell means `/bin/sh` and is permitted).
 - `sshd.service` is disabled or masked.
-- `PermitRootLogin` is not one of `yes`, `prohibit-password`, `without-password`.
-  `no`, `forced-commands-only` and unknown values fail.
-- `DenyUsers` or `DenyGroups` match root. `AllowUsers` or `AllowGroups` exclude root.
-  Wildcards and negated patterns (`!name`) are evaluated, and no shell globbing is done.
-- No viable root login method would remain. Public-key login is viable if one-context
-  is present, or if `REMOVE_ROOT_AUTHORIZED_KEYS=0` and `authorized_keys` is non-empty.
-  Password login is viable only if `PasswordAuthentication yes`, `PermitRootLogin yes`
-  and root has a usable password hash.
+- `sshd -T` is missing or fails (for example, broken config). There is no fallback parser.
+- `PermitRootLogin` is not `yes`, `prohibit-password` or `without-password`.
+- `DenyUsers` or `DenyGroups` match root, or `AllowUsers` or `AllowGroups` exclude root.
+- No viable root login method remains: public-key login requires one-context or
+  `REMOVE_ROOT_AUTHORIZED_KEYS=0` with a non-empty `authorized_keys`; password login requires
+  `PasswordAuthentication yes`, `PermitRootLogin yes` and a usable root password hash.
 
-**How the sshd settings are read.** On a real host the effective values come from
-`sshd -T -C user=root,host=localhost,addr=127.0.0.1`. The list directives (`DenyUsers`,
-`AllowUsers`, `DenyGroups`, `AllowGroups`) are joined over all their lines.
+**How sshd settings are read.** Each check generates a temporary ed25519 key in `mktemp -d`, runs
+`sshd -T -h <temp_key> -C user=root,host=localhost,addr=127.0.0.1`, and deletes the temp directory
+immediately. Passing `-h` keeps `sshd -T` working in step 11 verification after step 10 removes
+host keys. `sshd` handles `Include`, `Key=value`, quotes and multi-line lists.
 
-If `sshd -T` is not available, the script parses the files itself:
+- In `DenyUsers`, `AllowUsers`, `DenyGroups` and `AllowGroups`, OpenSSH treats `!name` as never
+  matching and never cancelling another pattern (`DenyUsers !root *` still denies root;
+  `AllowUsers * !root` still allows root). The script ignores `!` entries and matches patterns
+  without shell globbing, stripping any `@host` suffix.
+- `DenyGroups` and `AllowGroups` check **all** groups of `root` (`id -Gn root`), not only primary group `root`.
 
-- `/etc/ssh/sshd_config` is read first. Its `Include` lines are followed **in the position they
-  have in the file**, so a directive above an `Include` wins over the included files.
-- If `sshd_config` has no `Include`, the drop-in directory `/etc/ssh/sshd_config.d/*.conf` is
-  read after it, in lexical order.
-- The first match wins for single-value directives, and parsing stops at the first `Match` block.
+**What the one-context check proves.** It confirms the component is installed (`/etc/one-context.d`,
+`one-contextd`, or `one-context` units). It does **not** prove the CONTEXT ISO of future clones
+contains your `SSH_PUBLIC_KEY`. Check the context template before relying on key login.
 
-On the standard AlmaLinux layout (`Include` at the top) the result is the same as OpenSSH's.
-
-Without one-context (`REMOVE_ROOT_AUTHORIZED_KEYS=1`), the image needs one of: password
-login (`PasswordAuthentication yes`, `PermitRootLogin yes`, and a root password hash), or
-`REMOVE_ROOT_AUTHORIZED_KEYS=0` with a non-empty `authorized_keys`.
-The OpenSSH default (`prohibit-password`) and removed keys fail the check.
-
-**What the one-context check proves.** It confirms that the component is installed
-(`/etc/one-context.d`, `one-contextd`, or the `one-context` units). It does **not** prove that
-the CONTEXT ISO of future clones carries your `SSH_PUBLIC_KEY`. If the public-key path is the
-only way in, check the context template yourself before you use the image.
-
-`/root/.ssh/authorized_keys` is removed late: only in step 12, after all verification passed.
-If anything failed earlier, the key stays and SSH access is kept.
+`/root/.ssh/authorized_keys` is removed in step 12, only after verification passes.
 
 ## Regular local users
 
-The script removes regular local users. Everything else is preserved.
+**Preserved** (never removed): `root`; any UID 0 account; `nobody`, `nfsnobody`; UIDs outside
+`UID_MIN..UID_MAX` from `/etc/login.defs` (defaults 1000..60000); accounts whose shell is nologin,
+false, halt, shutdown or sync; users in `KEEP_USERS` / `--keep-users`.
 
-**Preserved** (never removed): `root`; any UID 0 account; `nobody`, `nfsnobody`;
-UIDs outside `UID_MIN..UID_MAX` from `/etc/login.defs` (defaults 1000..60000);
-accounts whose shell is nologin, false, halt, shutdown, sync, or empty (system and service
-accounts, even in the UID range); users listed in `KEEP_USERS` (or `--keep-users`).
+**Removed**: every other account in the UID range with a login shell. **An empty shell means
+`/bin/sh` (login), so a regular user in range with an empty shell is removed.** Per user, in order:
 
-**Removed**: every other account in the UID range with a login shell. Per user, in this order:
-
-1. **Sudoers first.** Strip the user's individual sudo rules (details below). This runs before
-   the account is locked, so a failure here leaves the account untouched.
-2. Lock the account (`usermod -L -e 1`).
-3. Terminate sessions and processes, only with `--terminate-user-sessions` (see below).
-4. Remove `~/.ssh`, `/etc/ssh/authorized_keys/<user>`, `/etc/ssh/authorized_keys.d/<user>`.
-5. Remove cron and at jobs: spool files, and `/etc/cron.d` files named after the user, always. On a
-   real host only: `crontab -r`, `/etc/cron.d` files owned by its UID, and `at` jobs owned by its UID.
+1. **Sudoers first** (details below), before locking the account, so failures leave it untouched.
+2. Lock account (`usermod -L -e 1`).
+3. Terminate sessions and processes (only with `--terminate-user-sessions`).
+4. Remove `~/.ssh` (only if the home directory is safe, see below), `/etc/ssh/authorized_keys/<user>`, `/etc/ssh/authorized_keys.d/<user>`.
+5. Remove cron and at jobs: `/var/spool/cron/<user>`, and files in `/etc/cron.d` and `/var/spool/at` matching the username or owned by its UID.
 6. Remove linger, mail spool and `/run/user/<uid>`.
-7. `userdel -r`. The home directory is removed only if it is safe (see below). Otherwise
-   `userdel` runs without `-r`, and the directory stays on disk.
+7. `userdel -r` (without `-f`) if the home directory is safe; otherwise `userdel` without `-r`, keeping the directory.
 8. Remove the personal group if no member or primary-group user remains.
 
-**Sudoers cleanup.** The script strips the user's individual rules from `/etc/sudoers` and
-`/etc/sudoers.d/*`:
+**Sudoers cleanup.** Covers `/etc/sudoers` and `/etc/sudoers.d/*` (skipping `README`, `*~`,
+`*.rpmnew`, `*.rpmsave`, `*.bak`):
 
-- A file that holds only that user's rules is deleted, after a backup is made. If the full
-  `visudo -c` check fails after the deletion, the backup is restored.
-- A mixed file is edited. **`visudo` is required for this.** The edited copy is checked, and then
-  the full sudoers configuration is checked with `visudo -c`. On a failure, the original is restored
-  from the backup. If `visudo` is missing, the script refuses to edit the file.
-- `Defaults` lines, `%group` rules and other users' rules are kept.
-- `#include`, `#includedir`, `@include` and `@includedir` count as active content. A file that
-  contains them is never deleted.
+- **Phase 1 (before any edit):** scans all files, joining `\` continuation lines. Ambiguous rules
+  (comma-separated lists like `alice,bob`, `User_Alias`/`Runas_Alias`/`Defaults` mentioning the
+  user) log an error and skip `userdel` for that user (exit 1).
+- **Phase 2:** strips rules whose first word is `<user>` or `#<uid>`, including `\`
+  continuation lines. `Defaults`, `%group` rules, other users' rules and `#include` / `#includedir`
+  / `@include` / `@includedir` lines are kept. A drop-in is deleted if no active line
+  remains after its rules were stripped, or if it is named after the user and has no active line (`/etc/sudoers` is never deleted).
+- **Transaction:** edits use `FILE.golden-new` and `FILE.golden-old` (`cp -a`, preserving owner,
+  mode and SELinux context), validate each edited file and the full config with
+  `visudo -c -O -P -f`, and restore **all** modified files on failure. Missing `visudo` blocks
+  editing and removal.
 
-**Ambiguous sudoers rules block the user.** A rule the script cannot strip safely is one of:
-a comma-separated user list (`alice,bob`), a `User_Alias` line that names the user, or a
-`Defaults:<user>` line. The script logs an error and **skips `userdel` for that user**. The run
-ends with exit 1. Clean those lines by hand, then run again.
+**Safe home check.** A home directory is removed only if it matches `^(/[A-Za-z0-9._@+-]+)+/?$`,
+contains no `.` or `..` components, equals `realpath -m` after trimming a trailing `/` (catching
+`//` and symlinks in the home or any parent component), is not a protected system path (`/`,
+`/home`, `/opt`, `/srv`, `/mnt`, `/media`, or `/root`, `/etc`, `/usr`, `/var`, `/bin`, `/sbin`,
+`/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/run`, `/tmp` and their subtrees), does not
+equal/contain/sit inside another account's home (after normalizing `//`), and is neither a
+mountpoint nor contains one (unreadable `/proc/self/mountinfo` fails closed).
 
-**A home directory is removed only if it is safe.** It must be absolute and not a protected system
-path. Protected paths are `/`, `/home`, `/root`, and all subtrees of `/root`, `/etc`, `/usr`, `/var`,
-`/bin`, `/sbin`, `/lib`, `/lib64`, `/boot`, `/dev`, `/proc`, `/sys`, `/run`, `/tmp`, and `/opt`,
-`/srv`, `/mnt`, `/media`. The check also covers:
+**Session and process check.** Checks `who`, `loginctl`, and both effective and real UID processes
+(`pgrep -u` and `pgrep -U`; `rc >= 2` fails closed as active). Hard blocks: `SUDO_USER`, or owner
+of an ancestor process of the script (walks `/proc/<pid>/status` for `PPid` and real/effective
+`Uid`; unreadable fails closed). Active sessions/processes block `--apply` unless
+`--terminate-user-sessions` is set (`loginctl terminate-user`, `pkill -TERM` and `pkill -KILL` on
+both `-u` and `-U` with ~3 s wait; survivors skip that user and exit 1).
 
-- **Symlinks in the path.** None of the parent components may be a symlink, and the home itself
-  may not be one. The path is canonicalised with `realpath`, so a disguised path is caught too.
-- **Overlaps.** It must not be equal to, a parent of, or a child of another account's home.
-- **Mountpoints (real host).** It must not be a mountpoint and must not contain a nested mountpoint.
-  If `/proc/self/mountinfo` cannot be read, the check fails closed and the home is kept.
-
-A home outside `/home` (for example `/var/lib/appsvc`) is therefore not deleted.
-
-**Session and process check.** Before removal the script checks `who`, `loginctl` sessions and
-the processes of the user. It refuses in these cases:
-
-- The user is `SUDO_USER`. Always a hard block: run from a direct root session.
-- The user owns an ancestor process of the script. Always a hard block, but this check runs on a
-  real host only. It reads `PPid` from `/proc/<pid>/status`.
-- The user has an active session or process, and `--terminate-user-sessions` is not set.
-  `--apply` aborts. Close the sessions, or use the flag.
-
-**Processes are checked by both effective and real UID** (`pgrep -u` and `pgrep -U`). If either
-`pgrep` call fails with an error (exit code 2 or more), the check fails closed: the user counts as
-active, and the run does not remove it.
-
-With `--terminate-user-sessions`, the script runs `loginctl terminate-user`, then
-`pkill -TERM -U`, waits about 3 seconds, then `pkill -KILL -U`. If processes survive SIGKILL,
-that user is skipped and the run ends with exit 1.
-
-**Verification** checks: no regular local user remains; every preserved system and service
-account is still present; no removed user has a home, SSH, cron, sudo, linger, mail or
-runtime-dir artifact left; `visudo -c` passes; root SSH still passes the check above.
+**Verification** re-runs user discovery (no regular users left, preserved set unchanged), re-checks
+every recorded `purge` target is absent, checks sudoers (`visudo -c -O -P -f`), and re-checks root SSH.
 
 ## What it removes
 
 | Area | Removed |
 |------|---------|
-| Local users | Regular accounts as described above: home (if safe), SSH keys, cron/at, sudo rules, mail, linger, runtime dir, personal group |
-| SSH host keys | `/etc/ssh/ssh_host_*` (default, `REMOVE_SSH_HOST_KEYS=1`). Clones then generate their own keys through `sshd-keygen@`. See the host-keys section below. |
-| SSH client files of root | `/root/.ssh/id_*` (private and public client keys), `/root/.ssh/known_hosts`, `/root/.ssh/known_hosts.old`. The `/root/.ssh` directory itself remains. |
-| Journal and daemons | `auditctl -e 0` (skipped with a warning if auditd is immutable, see below), rsyslog stopped, journald stopped, journal directories, `imjournal.state`. Journald is treated as active when systemd reports it active. Socket files are not checked, because `RemoveOnStop=no` leaves them behind after a stop. |
-| Logs | Rotated and dated archives (`*.gz`, `*.xz`, `*.bz2`, `*.N`, `*-YYYYMMDD*`), `/var/log/anaconda`. Other regular files in `/var/log` are truncated, except SQLite `*.db*` files. Journal directories: only their top-level entries are removed. `wtmpdb` (`/var/lib/wtmpdb/wtmp.db*`, `/var/log/wtmp.db*`) and `lastlog2` (`/var/lib/lastlog/lastlog2.db*`) are deleted. `wtmp`, `btmp`, `lastlog`, `messages`, `secure` and `audit.log` are truncated. |
-| Temp files | `/tmp/oscap.*`, `/var/tmp/oscap.*`. Everything else in `/tmp` and `/var/tmp` is removed, **including `ssh-*` agent sockets** of the current session (agent keys are lost, the session itself is not killed). Kept: `systemd-private-*`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.XIM-unix`, `lost+found`. |
-| Installer and OpenSCAP | `anaconda-ks.cfg`, `/root/one-context-*.rpm`, `/root/cis-audit` (if `REMOVE_CIS_AUDIT=1`) |
-| Shell and tool history | In `/root` and `/home` (depth 2): `.bash_history`, `.zsh_history`, `.sh_history`, `.python_history`, `.mysql_history`, `.psql_history`, `.viminfo`, `.lesshst`, `.wget-hsts`. Root's `.bash_history` is recreated empty with mode 0600, and verification checks the mode. |
-| Account backups | `/etc/shadow-`, `/etc/passwd-`, `/etc/group-`, `/etc/gshadow-`, `/etc/subuid-`, `/etc/subgid-`; `/etc/security/opasswd` is truncated. Live `/etc/shadow` is kept. |
-| Package history | DNF4 `/var/lib/dnf/history.sqlite*`; DNF5 `transaction_history.sqlite*` under `/usr/lib/sysimage/libdnf5` and `/var/lib/libdnf5`. The rpmdb is kept. |
-| Package cache | `dnf clean all`; `dnf5 clean all` if `dnf5` is a separate binary |
-| Identity and entropy | `/etc/machine-id` (emptied; created with mode 0444 if absent), `/var/lib/dbus/machine-id`, `/var/lib/systemd/random-seed` (but see Known limits), `/var/lib/systemd/credential.secret` |
-| Network | NetworkManager `seen-bssids`, `timestamps`, `secret_key` and `*.lease` files; all `/etc/NetworkManager/system-connections/*.nmconnection` (if `CLEAN_NM_PROFILE=1`) |
-| AIDE | `/var/lib/aide/aide.db.gz`, `aide.db.new.gz` (if `CLEAN_AIDE_DB=1`) |
-| SSH | Per-user keys (above). `/root/.ssh/authorized_keys` (late, after verification). |
-| Itself | The script. If it lives in `/root/run`, that directory is removed. Otherwise only the script file. |
+| Local users | Regular accounts as above: home (if safe), SSH keys, cron/at, sudo rules, mail, linger, runtime dir, personal group |
+| SSH host keys | `/etc/ssh/ssh_host_*` (`REMOVE_SSH_HOST_KEYS=1`, default). Clones generate unique keys via `sshd-keygen@`. |
+| Root SSH client files | `/root/.ssh/id_*`, `/root/.ssh/known_hosts`, `/root/.ssh/known_hosts.old`. `/root/.ssh/` stays. |
+| Journal and daemons | `auditctl -e 0` (warns and continues if immutable), stops active units among `rsyslog.service`, `systemd-journald.service` (and its sockets), and `systemd-random-seed.service` before step 10; removes journal directories and `imjournal.state`. |
+| Logs | Rotated/dated archives (`*.gz`, `*.xz`, `*.bz2`, `*.N`, `*-YYYYMMDD*`), `/var/log/anaconda`. Other regular files in `/var/log` and `/var/log/audit` are truncated (except `*.db*`). Deletes `wtmpdb` and `lastlog2` databases; truncates `wtmp`, `btmp`, `lastlog`, `messages`, `secure`, `audit.log`. |
+| Temp files | Everything in `/tmp` and `/var/tmp` (including `oscap.*` and session `ssh-*` agent sockets; session stays open, agent keys are lost). Keeps `systemd-private-*`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.XIM-unix`, `lost+found`. |
+| Installer and OpenSCAP | `anaconda-ks.cfg`, `/root/one-context-*.rpm`, `/root/cis-audit` (`REMOVE_CIS_AUDIT=1`) |
+| Shell and tool history | In `/root` and `/home` (depth 2): `.bash_history`, `.zsh_history`, `.sh_history`, `.python_history`, `.mysql_history`, `.psql_history`, `.viminfo`, `.lesshst`, `.wget-hsts`. Root's `.bash_history` is recreated empty with mode 0600. |
+| Account backups | `/etc/{shadow,passwd,group,gshadow,subuid,subgid}-`; `/etc/security/opasswd` truncated. Live `/etc/shadow` stays. |
+| Package history & cache | DNF4 `/var/lib/dnf/history.sqlite*`; DNF5 `transaction_history.sqlite*` under `/usr/lib/sysimage/libdnf5` and `/var/lib/libdnf5`; `dnf clean all` / `dnf5 clean all` (skipped if same binary via `readlink -f`). rpmdb stays. |
+| Identity and entropy | `/etc/machine-id` (emptied, mode 0444 if created), `/var/lib/dbus/machine-id`, `/var/lib/systemd/random-seed` (its service is stopped first, so poweroff does not write the file again), `/var/lib/systemd/credential.secret` |
+| Network | NM `seen-bssids`, `timestamps`, `secret_key`, `*.lease`; all `*.nmconnection` profiles (`CLEAN_NM_PROFILE=1`) |
+| AIDE | `/var/lib/aide/aide.db.gz`, `aide.db.new.gz` (`CLEAN_AIDE_DB=1`) |
+| Root SSH key | `/root/.ssh/authorized_keys` (step 12, after verification) |
+| Itself | `/root/run` if the script lives there; otherwise only the script file |
 
 ## What it keeps
 
-- `root` and all system and service accounts (nologin shells, UIDs outside the regular range, `KEEP_USERS`).
-- `PermitRootLogin`, `PasswordAuthentication`
-- one-context, the CONTEXT ISO, the hostname
-- rpmdb and installed packages (see the postfix note in the Not covered section)
-- `/etc/shadow`, `/etc/passwd`, `/etc/group` (rewritten by `userdel`, not deleted)
-- `/root/.ssh/` (the directory). Only `authorized_keys`, `id_*` and `known_hosts*` are removed.
-- SSH host keys **only** if you set `REMOVE_SSH_HOST_KEYS=0` (see below).
+`root` and preserved accounts; `PermitRootLogin` and `PasswordAuthentication`; `one-context`,
+CONTEXT ISO and hostname; rpmdb and installed packages (removing postfix fails CIS
+`package_postfix_installed`); `/etc/passwd`, `/etc/shadow`, `/etc/group`; `/root/.ssh/` directory;
+SSH host keys only if `REMOVE_SSH_HOST_KEYS=0` (shared across clones).
 
-**SSH host keys (default: removed).** With the default `REMOVE_SSH_HOST_KEYS=1` the script removes
-`/etc/ssh/ssh_host_*`. Each clone then generates its own unique host keys through `sshd-keygen@`
-at its first start. Clones with the same keys would let anyone who holds a copy impersonate the
-host, and clients would see the same fingerprint on every clone.
-
-Set `REMOVE_SSH_HOST_KEYS=0` only if the keys must stay, for example if clones must keep a known
-fingerprint. Then every clone shares these keys. Verify the `sshd-keygen@` behaviour on a clone
-before you rely on it.
-
-**Auditd in CIS Level 2 (immutable).** If `auditctl -s` reports `enabled 2`, auditing
-cannot be disabled without a reboot. The script warns and continues. Records written
-during the run can still reach `audit.log` after its truncation. The verification
-logs a warning, not a FAIL. Clean `audit.log` offline if it must be zero bytes.
+**CIS Level 2 immutable auditd.** If `auditctl -s` reports `enabled 2`, auditing cannot be disabled
+without a reboot. The script warns and continues; verification warns (not FAIL) if new records
+reached `audit.log`. Clean `audit.log` offline if it must be zero bytes.
 
 ## Known limits
 
-- **`random-seed` comes back at poweroff.** `systemd-random-seed` writes a new
-  `/var/lib/systemd/random-seed` when the system shuts down. The script removes the file and
-  verifies that it is absent, but the file is written again after the verification, while the VM
-  powers off. The image then contains it. Two options:
-  - remove the file offline after poweroff, by mounting the disk in a rescue VM or another VM;
-  - mask `systemd-random-seed.service` before the cleanup. This changes how the image boots, so
-    decide before you run it.
-
-  Either way, check the finished image for the file before you use it.
-- **The one-context check proves only the component.** See the Requirements section. It does not
-  prove that clones receive an SSH key from the context. Check the CONTEXT ISO template.
-- **Mixed sudoers files need `visudo`.** Without it, the script refuses to edit them, and the
-  affected user is not removed. Install `visudo` (package `sudo`) or clean those files by hand.
+- **One-context check proves only installation.** Verify `SSH_PUBLIC_KEY` in the CONTEXT ISO template.
+  If the template also sets `USERNAME`, one-context creates that user with sudo rights and puts the
+  key into that user's `authorized_keys`, not root's.
+- **Mixed sudoers edits require `visudo`.** Without `visudo`, editing is refused and the user stays.
 
 ## Settings
 
-Set at the top of `prepare-golden-image.sh` (`1` = on, `0` = off):
+Top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 
 | Variable | Default | Effect |
 |----------|---------|--------|
-| `REMOVE_LOCAL_USERS` | `1` | Remove regular local users (see above). With `0`, step 1 is skipped. |
-| `TERMINATE_USER_SESSIONS` | `0` | Terminate sessions and processes of target users (`--terminate-user-sessions` sets `1`) |
-| `KEEP_USERS` | `""` | Extra usernames to keep, comma- or space-separated (`--keep-users` sets it) |
+| `REMOVE_LOCAL_USERS` | `1` | Remove regular local users (step 1) |
+| `TERMINATE_USER_SESSIONS` | `0` | Terminate target sessions/processes (`--terminate-user-sessions`) |
+| `KEEP_USERS` | `""` | Extra users to keep, comma- or space-separated (`--keep-users`) |
 | `REMOVE_CIS_AUDIT` | `1` | Remove `/root/cis-audit` |
-| `CLEAN_NM_PROFILE` | `1` | Remove all `*.nmconnection` profiles |
-| `CLEAN_AIDE_DB` | `1` | Remove the AIDE database |
-| `REMOVE_SELF` | `1` | Remove the script after a successful run (and `/root/run` if the script lives there) |
+| `CLEAN_NM_PROFILE` | `1` | Remove `*.nmconnection` profiles |
+| `CLEAN_AIDE_DB` | `1` | Remove AIDE database |
+| `REMOVE_SELF` | `1` | Remove script after success (and `/root/run` if inside it) |
 | `REMOVE_ROOT_AUTHORIZED_KEYS` | `1` | Remove `/root/.ssh/authorized_keys` after verification |
-| `REMOVE_SSH_HOST_KEYS` | `1` | Remove `/etc/ssh/ssh_host_*`, so clones generate unique keys. `0` keeps them (shared keys). |
-| `POWEROFF` | `1` | Power off after a clean, verified run (`--no-poweroff` sets `0`) |
+| `REMOVE_SSH_HOST_KEYS` | `1` | Remove `/etc/ssh/ssh_host_*` (`0` keeps shared keys) |
+| `POWEROFF` | `1` | Power off after clean, verified run (`--no-poweroff` sets `0`) |
 
-## Command-line flags
+## CLI flags and behaviour
 
-| Flag | Effect |
-|------|--------|
-| (none) | Dry-run. Prints the plan, changes nothing. |
-| `--apply` | Performs the cleanup |
-| `--no-poweroff` | Do not power off after a successful run. **The key and the script are already removed by then** (see INSTALL). |
-| `--terminate-user-sessions` | Terminate sessions and processes of target users (needed if any are active) |
-| `--keep-users <list>` or `--keep-users=<list>` | Keep these users. Comma-separated. Can be given more than once; the lists are merged. An empty value, or one that starts with `-`, is rejected with exit 2. |
-| `-h`, `--help` | Print the header |
-
-## Behaviour
+Flags: (none) dry-run; `--apply`; `--no-poweroff`; `--terminate-user-sessions`;
+`--keep-users <list>` / `--keep-users=<list>` (repeatable; empty or `-*` exits 2); `-h` / `--help`.
 
 | Situation | Result |
 |-----------|--------|
-| No arguments | Dry-run. Pre-flight issues are shown as warnings. Nothing changes. |
-| Not run as root | `Must run as root`, exit 1, nothing changes |
-| Unknown argument, `--keep-users` with no value, an empty value, or a value that starts with `-` | Exit 2 |
-| `--apply`, pre-flight fails (root SSH not guaranteed, active session without `--terminate-user-sessions`, `SUDO_USER` is a target, duplicate UID, unexpected UID 0, invalid username) | Exit 1, aborted before any change |
-| Host is not AlmaLinux | Warning only. The script does not block. Check before `--apply`. |
-| A component is missing (`auditctl`, `dnf`, `rsyslog`, journald, `usermod`, …) | Step skipped, not an error |
-| `--apply` succeeds and verification passes | Removes `/root/.ssh/authorized_keys` (step 12), removes the script (step 13), powers off (step 14). Exit 0. |
-| `--apply --no-poweroff` succeeds and verification passes (default `REMOVE_ROOT_AUTHORIZED_KEYS=1`) | Same as above, but the VM stays on. Exit 0. **A new SSH login by the removed key is no longer possible.** |
-| Verification finds a leftover (e.g. `/etc/shadow-` recreated) or a command fails | `FAIL`/`ERROR` line, exit 1. `authorized_keys` and the script are kept. No poweroff. |
-| A user's sudoers cleanup fails, or the rules are ambiguous | `ERROR` line, the account is not locked or removed, `userdel` skipped for that user, exit 1 |
-| `poweroff` itself fails | **Cleanup, verification, `authorized_keys` removal and self-removal are already done.** The script is gone. Exit 1. Power off the VM manually and do not boot it again. A re-run needs the script copied again (INSTALL, step 2). |
+| Dry-run (no args) | Pre-flight issues shown as warnings; nothing changes; exit 0 |
+| Not root | `Must run as root`, exit 1 |
+| Bad argument / invalid `--keep-users` | Exit 2 |
+| Pre-flight failure on `--apply` | Exit 1 before any change |
+| Non-AlmaLinux host | Warning only |
+| Missing optional component (`auditctl`, `dnf`, `rsyslog`, journald, …) | Skipped, not an error |
+| Clean, verified `--apply` | Step 12 removes `authorized_keys`, step 13 removes script, step 14 powers off; exit 0 |
+| Clean, verified `--apply --no-poweroff` | Same, VM stays on; exit 0. With default `REMOVE_ROOT_AUTHORIZED_KEYS=1`, new SSH key logins are no longer possible. |
+| Error or verification FAIL | Exit 1; `authorized_keys` and script kept; no poweroff |
+| Sudoers failure or ambiguous rule | Exit 1; account untouched and `userdel` skipped |
+| `poweroff` itself fails | Cleanup, key removal and self-removal are already done; script is gone; exit 1. Power off manually and do not boot it again (see [INSTALL.md](INSTALL.md)). |
 
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=198 FAIL=0
+bash test.sh     # expects: TOTAL: PASS=229 FAIL=0 (12 parallel groups, about 30 s)
 ```
 
-Run as root, the non-root check is skipped (one `SKIP` line), so the total is `PASS=197 FAIL=0`.
+As root, the non-root check and ancestor-process check are skipped (2 `SKIP` lines): `PASS=224 FAIL=0`.
 
-The tests run on a copy of the script. The copy gets `ROOT_PREFIX` set to a fixture and
-its root check removed. Nothing else is rewritten. `PATH` holds only stubs
-(`systemctl`, `journalctl`, `auditctl`, `dnf`, `who`, `loginctl`, `pgrep`, `pkill`,
-`usermod`, `userdel`, `groupdel`, `visudo`, `install`, `poweroff`) and a few basic tools.
+Tests run on an isolated copy of the script (only `ROOT_PREFIX` and the root check rewritten) with
+stubbed commands (`sshd`, `ssh-keygen`, `id`, `systemctl`, `journalctl`, `auditctl`, `dnf`, `who`,
+`loginctl`, `pgrep`, `pkill`, `usermod`, `userdel`, `groupdel`, `visudo`, `install`, `poweroff`,
+`find` with `-uid` shim). Fixture UIDs start at 5000 so they do not collide with the runner UID.
 
-Not covered by the fixture (real-host branches or no stub):
+Not covered by the fixture:
 
-- the ancestor-process block, the `crontab -r` and `at` job removal, `sshd -T`, the mountpoint check,
-  the `realpath` check and the lock file: all run only when `ROOT_PREFIX` is empty
+- real `/proc/self/mountinfo` mountpoint checks (no mountinfo fixture)
 - `dnf5 clean all` (no `dnf5` stub)
-- symlink guards on the parent path and on the home directory itself
-- `AllowGroups` and `DenyGroups`
-- `KEEP_USERS` set in the settings variable, and space-separated or repeated `--keep-users`
-- the non-AlmaLinux warning, and a failure of `auditctl -e 0` or `journalctl`
+- `KEEP_USERS` set in script variable; space-separated or repeated `--keep-users`
+- non-AlmaLinux warning; failures of `auditctl -e 0` or `journalctl`
 
 ## Not covered
 
-- **First boot of a clone**: machine-ID regeneration, host key creation through `sshd-keygen@`, one-context, networking.
-- **Login records after logout.** Logging out after the cleanup writes `wtmp`/`btmp`/`lastlog`
-  again. Clean the disk offline from another VM or a rescue image to remove them (see INSTALL).
-- **CIS or OpenSCAP compliance.** The script does not run remediation.
-- **Packages.** Installed packages are kept. CIS `package_postfix_installed` installs
-  postfix, so removing it after remediation fails that rule.
-- **Free space.** The script does not run `fstrim` or `virt-sparsify` (see INSTALL).
-- **Full test on a clone.** Run the whole sequence on a disposable clone before using the image.
-  This is where the `random-seed` and SSH-key issues from Known limits show up.
+- First boot of a clone (`machine-id`, `sshd-keygen@`, `one-context`, networking).
+- Login records written on logout (`wtmp`, `btmp`, `lastlog`); clean offline if needed (see [INSTALL.md](INSTALL.md)).
+- CIS/OpenSCAP remediation, `fstrim` or `virt-sparsify`.
+- Full test on a disposable clone before production use.

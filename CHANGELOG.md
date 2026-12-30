@@ -4,6 +4,73 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-31
+
+### Fixed
+
+- **Root SSH check after host key removal.** `check_root_ssh_access` now passes a temporary ed25519
+  key (`sshd -T -h <temp_key> -C user=root,host=localhost,addr=127.0.0.1`), so step 11 verification
+  uses real `sshd -T` even after step 10 deletes `/etc/ssh/ssh_host_*`. Previously `sshd -T` failed
+  with `no hostkeys available` and fell back to the manual parser.
+- **OpenSSH `!name` negation semantics.** In `AllowUsers`/`DenyUsers`/`AllowGroups`/`DenyGroups`,
+  `!name` never matches and never cancels another pattern (`DenyUsers !root *` denies root;
+  `AllowUsers * !root` allows root).
+- **`DenyGroups`/`AllowGroups` check all groups of `root`** (`id -Gn root`), not only primary group `root`.
+- **Canonical home path checks.** Paths with `//`, `..` or symlinks in any component are checked
+  via `realpath -m`; overlap checks normalize `//` (fixing `/home//alice` vs `/home/alice`).
+- **Sudoers `#UID` rules and backslash continuations.** Rules matching `#<uid>` and multi-line `\`
+  continuations (including `User_Alias`) are parsed and stripped properly.
+- **Sudo rights left behind after a successful run.** `#<uid>` rules, `#<uid>` in user lists or
+  aliases, and an alias that names the user on a `\` continuation line were missed. A later account
+  with the same name or UID inherited them. They are now removed, or block the user if ambiguous.
+  A list of hosts (`bob host1,host2=...`) is not mistaken for a list of users.
+- **Multi-file sudoers rollback.** Editing uses `FILE.golden-new` / `FILE.golden-old` (`cp -a`) and
+  validates each candidate and the full config with `visudo -c -O -P -f`; if validation fails on a
+  later file, all previously modified files are restored. Also handles `/etc/sudoers` containing only
+  a removed user's rules, treats `# alice,bob` as a comment, and blocks `#UID,other` lists.
+- **Crontab copy left in the image.** `crontab -r` saved the removed user's crontab to
+  `/root/.cache/crontab/crontab.<user>.bak`. The spool file is now removed directly.
+- **Ancestor process check** walks `/proc/<pid>/status` (`PPid` and real/effective `Uid`), failing
+  closed if unreadable.
+- **`systemd-random-seed.service` stop order.** Step 4 stops the service (whose `ExecStop` writes
+  the seed) before step 10 deletes `/var/lib/systemd/random-seed`, so that
+  shutdown does not recreate it.
+
+### Changed
+
+- **Empty shell behaviour change (breaking for empty-shell regular accounts):** an empty login shell
+  field in `/etc/passwd` defaults to `/bin/sh` (login), so regular users in `UID_MIN..UID_MAX` with
+  an empty shell are now **removed** instead of preserved. `root` with an empty shell remains allowed.
+- **Single code path for tests and real hosts.** `ROOT_PREFIX` is now only a path prefix (and fixed
+  `PATH` trigger); locking (`flock`), journald checks (`systemctl is-active`), `cron.d`/`at` UID
+  cleanup, ancestor checks and `visudo` validation run the same way everywhere.
+- **Refactored cleanup and verification.** Introduced `purge` to record and verify removed paths
+  from a single list, simplified `dnf`/`dnf5` handling, and reduced duplication in
+  `prepare-golden-image.sh`.
+
+### Removed
+
+- **Manual `sshd_config` fallback parser.** `sshd -T` is now mandatory; any failure aborts
+  fail-closed.
+- **`crontab -r` and Debian `/var/spool/cron/crontabs` path.** `/var/spool/cron/<user>` is removed
+  directly via `purge`.
+
+### Documentation
+
+- `README.md` notes that one-context gives the SSH key to `USERNAME`, if it is set, instead of root.
+- `README.md`, `INSTALL.md` and `CHANGELOG.md` updated for `1.5.1`; removed fallback parser,
+  `crontab -r` and "real host only" notes; trimmed repeated text between `README.md` and `INSTALL.md`.
+
+### Tests
+
+- Full cycle on an AlmaLinux 10.3 VM (CIS Level 2, SELinux enforcing, immutable auditd, one-context):
+  dry-run, blocked `--apply`, `--apply --terminate-user-sessions`, repeated run, poweroff, next boot.
+- `test.sh` parallelized across 12 groups (`TOTAL: PASS=229 FAIL=0`, about 30 s; as root:
+  `PASS=224 FAIL=0`, 2 `SKIP`s for non-root and ancestor-process checks). Added stubs for `sshd`
+  (enforcing `-h` when host keys are absent), `ssh-keygen`, `id -Gn`, and `find -uid` (rewriting
+  to `-path` predicates), plus 1.5.1 regression tests. Removed 3 obsolete Include/fallback parser
+  tests (9 checks).
+
 ## [1.5.0] - 2026-12-30
 
 ### Added
@@ -241,7 +308,8 @@ Tag: `v1.0.0`.
   removes itself. 54 checks.
 - `8c93e94` — README and INSTALL shortened; duplicated text removed.
 
-[1.5.0]: https://github.com/gohostkz/one-golden/compare/v1.4.2...HEAD
+[1.5.1]: https://github.com/gohostkz/one-golden/compare/v1.5.0...HEAD
+[1.5.0]: https://github.com/gohostkz/one-golden/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/gohostkz/one-golden/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/gohostkz/one-golden/compare/v1.4.0...v1.4.1
 [1.4.0]: https://github.com/gohostkz/one-golden/compare/v1.3.0...v1.4.0
