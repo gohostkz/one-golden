@@ -1,10 +1,9 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.5.1.
+# Golden image preparation for AlmaLinux 10. Version 1.6.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
 # Skip power off:    bash /root/run/prepare-golden-image.sh --apply --no-poweroff
-# Terminate procs:   bash /root/run/prepare-golden-image.sh --apply --terminate-user-sessions
 # Keep users:        bash /root/run/prepare-golden-image.sh --apply --keep-users u1,u2
 # Help:              bash /root/run/prepare-golden-image.sh --help
 #
@@ -12,10 +11,12 @@
 # along with their home dirs, SSH keys, cron/at jobs, and individual sudo rules.
 # Removes SSH host keys (/etc/ssh/ssh_host_*; set REMOVE_SSH_HOST_KEYS=0 to keep),
 # /var/lib/systemd/credential.secret, /root/.ssh/id_*, and /root/.ssh/known_hosts*.
-# Guarantees root SSH access before making changes (fail-closed pre-flight).
-# Kept by default: PermitRootLogin, PasswordAuthentication, one-context, CONTEXT ISO, hostname, rpmdb.
+# Access to the image comes only from OpenNebula context (USERNAME, SSH_PUBLIC_KEY, sudo).
+# Sets the sshd policy (root login and password login closed, key login on) before any change,
+# through one drop-in that is written only when the policy is not already in effect.
+# Kept by default: one-context, CONTEXT ISO, hostname, rpmdb, the sshd policy.
 #
-# Order: pre-flight (root/SSH/sessions) -> local user removal -> dnf clean ->
+# Order: pre-flight (sshd, one-context, sessions) -> sshd policy -> local user removal -> dnf clean ->
 # journald rotate/vacuum -> stop daemons -> journals -> /var/log & login DBs ->
 # /tmp & /var/tmp -> artifacts & histories -> account backups & dnf history ->
 # network/entropy/AIDE/machine-id -> root history -> verification ->
@@ -28,14 +29,14 @@
 set -u
 set -o pipefail
 
-VERSION="1.5.1"
+VERSION="1.6.0"
 
 # Path prefix (always empty on real hosts; overridden ONLY in test.sh's isolated copy)
 ROOT_PREFIX=""
 
 # Settings (1 = do it, 0 = skip)
 REMOVE_LOCAL_USERS=1           # remove regular local users (except root and system/service accounts)
-TERMINATE_USER_SESSIONS=0      # terminate active sessions/processes of target users (--terminate-user-sessions sets 1)
+TERMINATE_USER_SESSIONS=1      # terminate active sessions/processes of target users (0: abort --apply if there are any)
 KEEP_USERS=""                  # comma- or space-separated extra usernames to keep (--keep-users sets this)
 REMOVE_CIS_AUDIT=1             # remove /root/cis-audit (OpenSCAP reports and scripts)
 CLEAN_NM_PROFILE=1             # remove all /etc/NetworkManager/system-connections/*.nmconnection profiles
@@ -55,7 +56,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --apply)                   APPLY=1 ;;
         --no-poweroff)             POWEROFF=0 ;;
-        --terminate-user-sessions) TERMINATE_USER_SESSIONS=1 ;;
+        --terminate-user-sessions) TERMINATE_USER_SESSIONS=1 ;;   # already the default
         --keep-users|--keep-users=*)
             if [ "$1" = "--keep-users" ]; then
                 shift
@@ -118,6 +119,10 @@ PRESERVED_SNAPSHOT=""     # PRESERVED_USERS as text, compared again during verif
 PURGE_DESC=()             # descriptions of purged items, re-checked in step 11
 PURGE_SETS=()             # newline-separated absolute patterns for each PURGE_DESC entry
 SUDO_EDITED=()            # sudoers files changed for the current user (rolled back on failure)
+
+# SSH policy of the finished image. The drop-in sorts before the CIS hardening one: the first value wins.
+SSHD_POLICY=( "PermitRootLogin no" "PasswordAuthentication no" "KbdInteractiveAuthentication no" "PubkeyAuthentication yes" )
+SSHD_DROPIN="${ROOT_PREFIX}/etc/ssh/sshd_config.d/00-00-one-golden.conf"
 
 # Shared find predicates (used for cleanup and for verification)
 LOG_ARCHIVE_PRED=( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -regex '.*\.[0-9]+$' -o -name '*-20[0-9][0-9][01][0-9][0-3][0-9]*' )
@@ -384,143 +389,103 @@ has_one_context() {
     systemctl cat one-context.service >/dev/null 2>&1 || systemctl cat one-context-local.service >/dev/null 2>&1
 }
 
-# Root has a usable password hash (not empty, not locked, not "x")
-root_has_usable_password() {
-    local shadow="${ROOT_PREFIX}/etc/shadow" hash
-    [ -r "$shadow" ] || return 1
-    hash="$(awk -F: '$1 == "root" { print $2; exit }' "$shadow" 2>/dev/null || true)"
-    case "$hash" in
-        ""|"x"|"*"|"!"*) return 1 ;;
-        *) return 0 ;;
-    esac
+# Effective global sshd settings, plus one debug line per configuration file that sshd reads
+# (every Include and symlink resolved by sshd itself). Needs no host keys; fails on a broken config.
+sshd_config_dump() {
+    sshd -G -dd 2>&1 | tr -d '\r'
 }
 
-# Effective sshd configuration for a temporary host key and root's connection context.
-# Any failure (no sshd, broken configuration) returns 1, which the caller treats as fail-closed.
-sshd_dump() {
-    local kdir key out rc=0
-    kdir="$(mktemp -d)" || return 1
-    key="${kdir}/key"
-    if ! ssh-keygen -q -t ed25519 -N '' -f "$key" >/dev/null 2>&1; then
-        rm -rf -- "$kdir"
+# 0 if the SSH policy is in effect. The dump leaves out Match blocks for specific users or groups,
+# so a Match block may only repeat policy values: another value, or an Include, is a violation.
+sshd_policy_ok() {
+    local conf line hits unit result=0
+    local -a files=()
+    if ! conf="$(sshd_config_dump)"; then
+        log_error "sshd -G failed (sshd missing or configuration invalid)"
         return 1
     fi
-    out="$(sshd -T -h "$key" -C user=root,host=localhost,addr=127.0.0.1 2>/dev/null)" || rc=$?
-    rm -rf -- "$kdir"
-    [ "$rc" -eq 0 ] || return 1
-    printf '%s\n' "$out"
-}
-
-# Values of one keyword in sshd -T output (list keywords print one element per line)
-sshd_get() {
-    awk -v k="$1" '$1 == k { print $2 }' <<< "$2"
-}
-
-# list_match LIST NAME...: 0 if a positive element matches any NAME. Negated elements ("!x") are
-# ignored: they never match on their own and do not cancel other entries. "@host" is dropped.
-list_match() {
-    local list="$1" e pat n
-    shift
-    while IFS= read -r e; do
-        [ -n "$e" ] || continue
-        [[ "$e" == !* ]] && continue
-        pat="${e%%@*}"
-        for n in "$@"; do
-            # shellcheck disable=SC2053
-            [[ "$n" == $pat ]] && return 0
-        done
-    done <<< "$list"
-    return 1
-}
-
-ssh_fail() {
-    log_error "Root SSH check: $*"
-    return 1
-}
-
-# Guarantee root SSH access before destructive changes and during final verification.
-# Uses only sshd -T output; an unreadable or failing sshd configuration is an error.
-check_root_ssh_access() {
-    local mode="$1" passwd_file="${ROOT_PREFIX}/etc/passwd"
-    local r_uid r_shell sshd_state conf permit_root pubkey_auth pass_auth list
-    local pubkey_viable=0 pass_viable=0 one_context=no
-    local -a root_groups=()
-
-    # 1. root account
-    [ -r "$passwd_file" ] || { ssh_fail "cannot read $passwd_file"; return 1; }
-    IFS=: read -r _ _ r_uid _ _ _ r_shell <<< "$(awk -F: '$1 == "root" { print; exit }' "$passwd_file")"
-    [ -n "$r_uid" ] || { ssh_fail "'root' account missing from $passwd_file"; return 1; }
-    [ "$r_uid" = "0" ] || { ssh_fail "'root' does not have UID 0 (found: $r_uid)"; return 1; }
-    if is_nologin_shell "$r_shell"; then
-        ssh_fail "'root' has non-login shell ($r_shell)"
-        return 1
-    fi
-
-    # 2. sshd.service must not be disabled or masked
-    if command -v systemctl >/dev/null 2>&1; then
-        sshd_state="$(systemctl is-enabled sshd.service 2>/dev/null || true)"
-        case "$sshd_state" in
-            disabled|masked|masked-runtime) ssh_fail "sshd.service is $sshd_state"; return 1 ;;
-        esac
-    fi
-
-    # 3. Effective sshd settings
-    if ! conf="$(sshd_dump)"; then
-        ssh_fail "sshd -T failed (sshd missing or configuration invalid)"
-        return 1
-    fi
-    permit_root="$(sshd_get permitrootlogin "$conf")"
-    pubkey_auth="$(sshd_get pubkeyauthentication "$conf")"
-    pass_auth="$(sshd_get passwordauthentication "$conf")"
-    case "$permit_root" in
-        yes|prohibit-password|without-password) ;;
-        *) ssh_fail "PermitRootLogin is '$permit_root' (not allowing interactive root login)"; return 1 ;;
-    esac
-
-    read -ra root_groups <<< "$(id -Gn root 2>/dev/null)"
-    [ "${#root_groups[@]}" -gt 0 ] || { ssh_fail "cannot list groups of root"; return 1; }
-    if list_match "$(sshd_get denyusers "$conf")" root; then
-        ssh_fail "DenyUsers blocks root"
-        return 1
-    fi
-    if list_match "$(sshd_get denygroups "$conf")" "${root_groups[@]}"; then
-        ssh_fail "DenyGroups blocks root"
-        return 1
-    fi
-    list="$(sshd_get allowusers "$conf")"
-    if [ -n "$list" ] && ! list_match "$list" root; then
-        ssh_fail "AllowUsers excludes root"
-        return 1
-    fi
-    list="$(sshd_get allowgroups "$conf")"
-    if [ -n "$list" ] && ! list_match "$list" "${root_groups[@]}"; then
-        ssh_fail "AllowGroups excludes root"
-        return 1
-    fi
-
-    # 4. At least one viable authentication method must remain after cleanup
-    if has_one_context; then
-        one_context=yes
-    fi
-    if [ "$pubkey_auth" = "yes" ]; then
-        if [ "$one_context" = yes ]; then
-            pubkey_viable=1
-        elif [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 0 ] && [ -s "${ROOT_PREFIX}/root/.ssh/authorized_keys" ]; then
-            pubkey_viable=1
+    for line in "${SSHD_POLICY[@]}"; do
+        if ! grep -qixF -- "$line" <<< "$conf"; then
+            log_warn "SSH policy not in effect: $line"
+            result=1
         fi
-    fi
-    if [ "$pass_auth" = "yes" ] && [ "$permit_root" = "yes" ] && root_has_usable_password; then
-        pass_viable=1
-    fi
-    if [ "$pubkey_viable" -eq 0 ] && [ "$pass_viable" -eq 0 ]; then
-        ssh_fail "no viable root SSH authentication method would remain (PermitRootLogin=$permit_root, PubkeyAuthentication=$pubkey_auth, PasswordAuthentication=$pass_auth, REMOVE_ROOT_AUTHORIZED_KEYS=$REMOVE_ROOT_AUTHORIZED_KEYS, one-context=$one_context)"
+    done
+
+    mapfile -t files < <(sed -n 's/^debug2: load_server_config: filename //p' <<< "$conf")
+    if [ "${#files[@]}" -eq 0 ] || ! hits="$(awk -v policy="$(printf '%s|' "${SSHD_POLICY[@],,}")" '
+        FNR == 1 { in_match = 0 }
+        { line = tolower($0); gsub(/[="[:space:]]+/, " ", line); gsub(/^ | $/, "", line) }
+        line ~ /^match / { in_match = 1 }
+        in_match && line ~ /^(include|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|skeyauthentication|pubkeyauthentication|dsaauthentication) / {
+            if (index("|" policy, "|" line "|") == 0) print FILENAME ": " $0
+        }' "${files[@]}")"; then
+        log_error "Cannot read the sshd configuration files"
         return 1
     fi
-
-    if [ "$mode" = "preflight" ]; then
-        log_info "Root SSH access guarantee: OK (PermitRootLogin=$permit_root, pubkey_viable=$pubkey_viable, password_viable=$pass_viable)"
+    if [ -n "$hits" ]; then
+        log_warn "Match block can override the SSH policy: $hits"
+        result=1
     fi
-    return 0
+    # Command line options win over every file. They come from the unit with its overrides and from
+    # /etc/sysconfig/sshd; any other EnvironmentFile is not expected.
+    if ! unit="$(systemctl cat sshd.service 2>/dev/null)"; then
+        log_error "Cannot read the sshd.service unit"
+        return 1
+    fi
+    hits="$({ printf '%s\n' "$unit"; cat -- "${ROOT_PREFIX}/etc/sysconfig/sshd" 2>/dev/null; } \
+        | grep -E "^[^#]*[[:space:]\"'=]-[[:alnum:]]*[of]|^[[:space:]]*EnvironmentFile" \
+        | grep -vxE 'EnvironmentFile=-?/etc/sysconfig/sshd' || true)"
+    if [ -n "$hits" ]; then
+        log_warn "sshd start options can override the SSH policy (-o, -f or another EnvironmentFile): $hits"
+        result=1
+    fi
+    return "$result"
+}
+
+# The image is reachable only through the user that one-context creates on deployment, so sshd
+# must be able to start and one-context must be installed. The policy itself is set later.
+check_ssh_preflight() {
+    local conf state limits
+    state="$(systemctl is-enabled sshd.service 2>/dev/null || true)"
+    case "$state" in
+        disabled|masked|masked-runtime) pfail "sshd.service is $state" ;;
+    esac
+    if ! has_one_context; then
+        pfail "one-context is not installed: a deployed VM would get no user, SSH key or sudo rights"
+    fi
+    if ! conf="$(sshd_config_dump)"; then
+        pfail "sshd -G failed (sshd missing or configuration invalid)"
+        return
+    fi
+    limits="$(grep -E '^(allow|deny)(users|groups) ' <<< "$conf" | tr '\n' ';')"
+    [ -z "$limits" ] || log_warn "sshd limits who can log in; the context user must match: $limits"
+}
+
+# Enforce the SSH policy with one drop-in, only if the configuration does not already provide it.
+# sshd is not reloaded: open sessions stay, the policy applies from the next boot.
+ensure_ssh_policy() {
+    local marker="# Written by one-golden"
+    if sshd_policy_ok; then
+        log_info "SSH policy is already in effect"
+        return 0
+    fi
+    if [ "$APPLY" -eq 0 ]; then
+        echo "  [dry-run] write $SSHD_DROPIN: ${SSHD_POLICY[*]}"
+        return 0
+    fi
+    if ! path_is_absent "$SSHD_DROPIN" && ! grep -qxF -- "$marker" "$SSHD_DROPIN"; then
+        fail "$SSHD_DROPIN was not written by this script and the SSH policy is not in effect; fix it by hand (nothing was changed)"
+        return 1
+    fi
+    echo "+ write $SSHD_DROPIN: ${SSHD_POLICY[*]}"
+    rm -f -- "$SSHD_DROPIN"
+    if ( umask 077; printf '%s\n' "$marker" "${SSHD_POLICY[@]}" > "$SSHD_DROPIN" ) && sshd_policy_ok; then
+        restorecon -- "$SSHD_DROPIN" >/dev/null 2>&1 || true
+        return 0
+    fi
+    rm -f -- "$SSHD_DROPIN"
+    fail "cannot enforce the SSH policy (reasons above); nothing else was changed"
+    return 1
 }
 
 # Classify local accounts into TARGET_USERS and PRESERVED_USERS
@@ -669,7 +634,7 @@ check_user_sessions_and_procs() {
     for row in "${TARGET_USERS[@]}"; do
         IFS=: read -r uname uid _ <<< "$row"
         if [ "${SUDO_USER:-}" = "$uname" ]; then
-            pfail "Cannot remove '$uname': matches SUDO_USER (run from a direct root session, not sudo)"
+            pfail "Cannot remove '$uname': matches SUDO_USER (run from a direct root session, or with systemd-run, see INSTALL)"
             continue
         fi
         if ancestor_owned_by "$uid"; then
@@ -687,9 +652,9 @@ check_user_sessions_and_procs() {
         elif [ "$TERMINATE_USER_SESSIONS" -eq 1 ]; then
             log_warn "$msg (--apply terminates it before removal)"
         elif [ "$APPLY" -eq 1 ]; then
-            pfail "$msg (use --terminate-user-sessions or close sessions first)"
+            pfail "$msg (TERMINATE_USER_SESSIONS=0: close the sessions first)"
         else
-            log_warn "$msg (--apply will block unless --terminate-user-sessions is set)"
+            log_warn "$msg (--apply will block: TERMINATE_USER_SESSIONS=0)"
         fi
     done
 }
@@ -1037,8 +1002,7 @@ if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
     PRESERVED_SNAPSHOT="$(printf '%s\n' "${PRESERVED_USERS[@]}")"
 fi
 
-# Root SSH is checked whether or not users are removed (fail closed if /etc/passwd is unreadable)
-check_root_ssh_access preflight || PREFLIGHT_FAILED=$((PREFLIGHT_FAILED + 1))
+check_ssh_preflight
 if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
     check_user_sessions_and_procs
 fi
@@ -1050,6 +1014,10 @@ if [ "$PREFLIGHT_FAILED" -gt 0 ]; then
     fi
     log_warn "Pre-flight reported $PREFLIGHT_FAILED issue(s) (dry-run continues; --apply would abort before changes)."
 fi
+
+# ---------------------------------------------------------------
+step "0b. SSH policy: no root login, no passwords, keys only"
+ensure_ssh_policy || exit 1
 
 # ---------------------------------------------------------------
 step "1. Regular local users removal (system/service accounts and root preserved)"
@@ -1317,7 +1285,7 @@ if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
     verify_fn "no individual sudo rules of removed users remain" verify_sudoers_absent
 fi
 verify_fn "sudoers syntax is valid (visudo -c)" sudoers_valid
-verify_fn "root SSH access remains valid" check_root_ssh_access verify
+verify_fn "SSH policy: no root login, no passwords, keys only" sshd_policy_ok
 
 # ---------------------------------------------------------------
 # Step 12: Remove /root/.ssh/authorized_keys ONLY AFTER everything else succeeded
@@ -1355,7 +1323,7 @@ echo "Kept (decisions):"
 if [ "$REMOVE_SSH_HOST_KEYS" -eq 0 ]; then
     echo "  - /etc/ssh/ssh_host_* (SSH host keys; set REMOVE_SSH_HOST_KEYS=1 if clones must regenerate)"
 fi
-echo "  - PermitRootLogin, PasswordAuthentication (sshd)"
+echo "  - sshd policy: ${SSHD_POLICY[*]} "
 echo "  - one-context and the CONTEXT ISO, hostname, rpmdb"
 echo "  - root and all system/service accounts"
 echo

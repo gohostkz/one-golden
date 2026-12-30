@@ -4,6 +4,77 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-31
+
+### Changed
+
+- **Access model change (breaking for root SSH workflows):** the golden image no longer guarantees
+  root SSH login. Instead, it **enforces** `PermitRootLogin no`, `PasswordAuthentication no`,
+  `KbdInteractiveAuthentication no`, and `PubkeyAuthentication yes` so clones are accessed only
+  through OpenNebula `one-context` (`USERNAME` + `SSH_PUBLIC_KEY`).
+- **Pre-flight checks** now verify only `sshd -G -dd` works, `sshd.service` is not disabled/masked,
+  and `one-context` is installed. `AllowUsers`/`AllowGroups`/`DenyUsers`/`DenyGroups` log a warning
+  with their values instead of blocking.
+- **Step 11 verification** checks the SSH policy via `sshd -G -dd`, reading every file reported by
+  `debug2: load_server_config: filename` (all `Include` targets and symlinks). `sshd -G` applies
+  `Match all` but not blocks for specific users or groups: repeating an exact policy value inside
+  `Match` is allowed, while any other value (including synonyms `ChallengeResponseAuthentication`,
+  `SkeyAuthentication`, `DSAAuthentication`) or an `Include` inside `Match` fails. `-o` or `-f` in
+  `sshd.service` (including overrides via `systemctl cat sshd.service`) or `/etc/sysconfig/sshd`,
+  or any `EnvironmentFile` other than `/etc/sysconfig/sshd`, also fails (`-4` and `--foo` are
+  allowed); an unreadable `sshd.service` unit fails closed.
+  `sshd -G` needs no host keys or `ssh-keygen`, avoiding SELinux denials inside `systemd-run`.
+- **Open sessions no longer block `--apply`.** Sessions and processes of the users being removed are
+  listed and terminated (`TERMINATE_USER_SESSIONS=1` is the new default; `0` restores the block).
+  `--terminate-user-sessions` is still accepted. Running from inside a removed user's own session
+  (`SUDO_USER`, ancestor process) is still refused.
+- **`SUDO_USER` block message** now hints `systemd-run` (see `INSTALL.md`).
+
+### Added
+
+- **Automatic SSH policy drop-in** (`/etc/ssh/sshd_config.d/00-00-one-golden.conf`, owner `root`,
+  mode `0600`, `restorecon`) right after pre-flight when the policy is not already met. It sorts
+  before `00-complianceascode-hardening.conf` so first-match wins. An existing
+  `00-00-one-golden.conf` is rewritten only if the script wrote it (`# Written by one-golden`);
+  a foreign file is left alone and the script exits 1.
+  If a newly written drop-in still fails the policy check (set above `Include`, inside a `Match`
+  block, or overridden by `sshd.service` / `/etc/sysconfig/sshd`), it is removed and the script
+  exits 1 before making any other change. Existing CIS configs are left untouched when the policy
+  is already met; `sshd` is not reloaded.
+
+### Removed
+
+- Root SSH availability checks (`check_root_ssh_access`, `ssh_fail`, `list_match`,
+  `root_has_usable_password`, `Allow*`/`Deny*` blocking, `id -Gn`, `pubkey_viable`/`password_viable`).
+- `ssh-keygen` temporary host key generation for `sshd -T` (replaced with `sshd -G` + `Match` scan
+  due to SELinux blocking `ssh-keygen` writes inside `systemd-run`).
+
+### Documentation
+
+- `README.md`: new 1.6.0 access model, required `USERNAME` + `SSH_PUBLIC_KEY` in context, and
+  CIS L2 sudo options (`USERNAME_SUDO=NO`, `PASSWORD`/`CRYPTED_PASSWORD`, `START_SCRIPT`).
+- `INSTALL.md`: added `systemd-run` launch method, `sudo install -m 700` staging (owner, mode and
+  SELinux label), and Sunstone image/template/context steps.
+
+### Tests
+
+- `test.sh` updated for 1.6.0 (`TOTAL: PASS=279 FAIL=0`, 13 parallel groups; as root: `PASS=274`,
+  2 `SKIP`s). Upgraded `sshd` stub to `-G -dd` (emitting `debug2: load_server_config: filename`
+  for `sshd_config`, drop-ins, symlinks, and `Include` targets, first-match-wins) and `systemctl
+  cat sshd.service` (default unit with `EnvironmentFile=-/etc/sysconfig/sshd` and `ExecStart`);
+  removed `ssh-keygen` and `id` stubs and obsolete root-SSH-availability tests; added SSH policy,
+  drop-in creation/rollback, pre-existing drop-in refusal, `Match` (`User`, `Group`, `all`,
+  harmless, policy repeat, `Include`, `SkeyAuthentication`), missing `sshd_config.d`,
+  `sshd.service` (`ExecStart` `-o`, extra `EnvironmentFile`, unreadable unit),
+  `/etc/sysconfig/sshd` `OPTIONS` (`-o`/`-f` blocked, `-4 --foo` allowed), `AllowGroups` warning,
+  dry-run, repeat, and mid-run corruption tests.
+
+- Checked on an AlmaLinux 10.3 KVM guest (OpenNebula, SELinux enforcing, CIS L2): dry-run changes
+  nothing; `--apply --no-poweroff` from a root session and through `systemd-run` (33 PASS, 0 FAIL);
+  after a reboot one-context created the user, key login and sudo work, root and password logins are
+  refused, host keys and machine-id are new. Not checked yet: a new VM from the saved image and the
+  strict sudo variant.
+
 ## [1.5.1] - 2026-12-31
 
 ### Fixed
@@ -308,7 +379,8 @@ Tag: `v1.0.0`.
   removes itself. 54 checks.
 - `8c93e94` — README and INSTALL shortened; duplicated text removed.
 
-[1.5.1]: https://github.com/gohostkz/one-golden/compare/v1.5.0...HEAD
+[1.6.0]: https://github.com/gohostkz/one-golden/compare/v1.5.1...HEAD
+[1.5.1]: https://github.com/gohostkz/one-golden/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/gohostkz/one-golden/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/gohostkz/one-golden/compare/v1.4.1...v1.4.2
 [1.4.1]: https://github.com/gohostkz/one-golden/compare/v1.4.0...v1.4.1

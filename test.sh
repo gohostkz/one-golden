@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for prepare-golden-image.sh v1.5.1 on a fake AlmaLinux 10 + OpenNebula + CIS tree.
+# Tests for prepare-golden-image.sh v1.6.0 on a fake AlmaLinux 10 + OpenNebula + CIS tree.
 # The copy under test gets ROOT_PREFIX=<fixture> and no root check; nothing else is rewritten.
 # PATH holds only stubs and a few basic tools, so no real system command can be reached.
 # Independent test groups run in parallel, each in its own subdirectory.
@@ -16,7 +16,7 @@ FAIL=0
 unset SUDO_USER
 
 mkdir -p "$SAFE"
-for tool in bash sh awk sed grep find rm truncate install chmod mv mktemp dirname basename \
+for tool in bash sh awk sed grep find rm truncate install chmod mv mkdir mktemp dirname basename \
             date cat sleep tr wc readlink realpath stat cp md5sum sort flock; do
     path="$(type -P "$tool")" || { echo "missing tool: $tool" >&2; exit 1; }
     ln -s "$path" "$SAFE/$tool"
@@ -48,9 +48,11 @@ stub() {  # $1 = name, body on stdin
     chmod +x "$BIN/$1"
 }
 
-set_sshd() {  # effective sshd -T lines; defaults added for omitted keys
+DROPIN="etc/ssh/sshd_config.d/00-00-one-golden.conf"
+
+set_sshd() {  # effective sshd -G lines; defaults added for omitted SSHD_POLICY keys
     local lines=() arg k d
-    for d in "permitrootlogin without-password" "pubkeyauthentication yes" "passwordauthentication no"; do
+    for d in "permitrootlogin no" "passwordauthentication no" "kbdinteractiveauthentication no" "pubkeyauthentication yes"; do
         k="${d%% *}"
         for arg in "$@"; do [ "${arg%% *}" = "$k" ] && { k=""; break; }; done
         [ -z "$k" ] || lines+=( "$d" )
@@ -62,39 +64,76 @@ set_sshd() {  # effective sshd -T lines; defaults added for omitted keys
 build_stubs() {
     stub sshd <<'S'
 [ "${STUB_FAIL:-}" != sshd ] || exit 1
-[[ " $* " == *" -T "* ]] || exit 2
-if key="$(opt_val -h "$@")"; then
-    [ -s "$key" ] || { echo "no hostkeys available" >&2; exit 1; }
-elif ! grep -qs . "$FX"/etc/ssh/ssh_host_*_key 2>/dev/null; then
-    echo "no hostkeys available" >&2; exit 1
+[[ " $* " == *" -G "* ]] || exit 2
+want_dd=0
+[[ " $* " != *" -dd "* ]] || want_dd=1
+declare -A seen=() seen_file=()
+out_lines=()
+emit_file() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    [ -z "${seen_file[$f]:-}" ] || return 0
+    seen_file["$f"]=1
+    [ "$want_dd" -eq 0 ] || printf 'debug2: load_server_config: filename %s\n' "$f" >&2
+}
+add_file() {
+    local f="$1" line low k v tok in_match=0
+    [ -f "$f" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line="${line%%#*}"
+        low="${line,,}"
+        [[ "$low" =~ ^[[:space:]]*match([[:space:]=]|$) ]] && in_match=1
+        [[ "$line" =~ ^[[:space:]]*([^[:space:]=]+)[[:space:]=]+(.+)$ ]] || continue
+        k="${BASH_REMATCH[1],,}"; v="${BASH_REMATCH[2]}"
+        v="${v%"${v##*[![:space:]]}"}"
+        if [ "$k" = include ]; then
+            local inc_pat inc_f
+            for inc_pat in $v; do
+                while IFS= read -r inc_f; do
+                    [ -f "$inc_f" ] || continue
+                    inc_files+=( "$inc_f" )
+                done < <(compgen -G "${FX}${inc_pat}" || true)
+            done
+            continue
+        fi
+        [ "$in_match" -eq 0 ] || continue
+        case "$k" in
+            allowusers|denyusers|allowgroups|denygroups)
+                for tok in $v; do out_lines+=( "$k $tok" ); done ;;
+            *)
+                [ -n "${seen[$k]:-}" ] || { seen[$k]=1; out_lines+=( "$k ${v,,}" ); } ;;
+        esac
+    done < "$f"
+}
+inc_files=()
+add_file "$STATE/sshd_pre"
+for df in "$FX"/etc/ssh/sshd_config.d/*.conf; do
+    [ -f "$df" ] || continue
+    emit_file "$df"
+    add_file "$df"
+done
+if [ -f "$FX/etc/ssh/sshd_config" ]; then
+    emit_file "$FX/etc/ssh/sshd_config"
+    add_file "$FX/etc/ssh/sshd_config"
 fi
-cat "$STATE/sshd_t"
-S
-    stub ssh-keygen <<'S'
-[ "${STUB_FAIL:-}" != ssh-keygen ] || exit 1
-key="$(opt_val -f "$@")" || exit 2
-[ -n "$key" ] || exit 2
-echo "temp-ed25519" > "$key"
-echo "ssh-ed25519 AAAAtemp" > "$key.pub"
-S
-    stub id <<S
-if [ "\${1:-}" = -Gn ]; then
-    u="\${2:-root}"
-    gid="\$(awk -F: -v u="\$u" '\$1 == u { print \$4; exit }' "\$FX/etc/passwd")"
-    [ -n "\$gid" ] || exit 1
-    awk -F: -v u="\$u" -v g="\$gid" '
-        \$3 == g { out=(out == "" ? \$1 : out " " \$1); next }
-        { n = split(\$4, m, ","); for (i = 1; i <= n; i++) if (m[i] == u) { out=(out == "" ? \$1 : out " " \$1); break } }
-        END { print out }
-    ' "\$FX/etc/group"
-    exit 0
-fi
-exec $REAL_ID "\$@"
+for inc_f in "${inc_files[@]}"; do
+    emit_file "$inc_f"
+    add_file "$inc_f"
+done
+add_file "$STATE/sshd_t"
+printf '%s\n' "${out_lines[@]}"
 S
     stub systemctl <<'S'
 case "$1" in
     cat)
         case "$2" in
+            sshd.service)
+                [ -z "${STUB_FAIL_SSHD_UNIT:-}" ] || exit 1
+                if [ -f "$STATE/sshd_unit" ]; then
+                    cat "$STATE/sshd_unit"
+                else
+                    printf '[Service]\nEnvironmentFile=-/etc/sysconfig/sshd\nExecStart=/usr/sbin/sshd -D $OPTIONS\n'
+                fi ;;
             one-context*) [ -z "${STUB_NO_ONECTX:-}" ] || exit 1 ;;
             rsyslog.service) [ -z "${STUB_NO_RSYSLOG:-}" ] || exit 1 ;;
             systemd-journald*) [ -z "${STUB_NO_JOURNALD:-}" ] || exit 1 ;;
@@ -172,6 +211,7 @@ S
     stub install <<S
 [ -z "\${STUB_RECREATE_SHADOW:-}" ] || echo pw > "\$FX/etc/shadow-"
 [ -z "\${STUB_AUDIT_WRITE:-}" ] || echo record >> "\$FX/var/log/audit/audit.log"
+[ -z "\${STUB_CORRUPT_SSHD:-}" ] || echo "permitrootlogin yes" > "\$STATE/sshd_pre"
 exec $REAL_INSTALL "\$@"
 S
     # Rewrite -uid <N> into GNU find -path predicates from $STATE/uid_<N> (or -false if empty/missing)
@@ -248,6 +288,7 @@ E
     put_all '#!/bin/sh' etc/one-context.d/loc-10-network
     put_all hk etc/ssh/ssh_host_ed25519_key etc/ssh/ssh_host_ed25519_key.pub etc/ssh/ssh_host_ed25519_key-cert.pub
     put etc/ssh/sshd_config <<< '# sshd_config marker'
+    mkdir -p "$FX/etc/ssh/sshd_config.d"
     put etc/sudoers <<< 'root ALL=(ALL) ALL'
     put etc/sudoers.d/alice <<< 'alice ALL=(ALL) NOPASSWD:ALL'
     put etc/sudoers.d/90-mixed <<< $'%wheel ALL=(ALL) ALL\nbob ALL=(ALL) NOPASSWD: /usr/bin/true\nalice2 ALL=(ALL) ALL'
@@ -316,7 +357,6 @@ blocked() {  # $1 = description, $2 = expected message, $3.. = args
     check "$desc: no destructive command ran" '! called "^(userdel|usermod|dnf|poweroff|systemctl stop|pkill|loginctl terminate)"'
 }
 
-sshd_blocked() { local d="$1" m="$2"; shift 2; fresh; set_sshd "$@"; blocked "$d" "$m"; }
 with_opts() {
     fresh
     while [ "$1" != -- ]; do set_opt "${1%%=*}" "${1#*=}"; shift; done
@@ -332,7 +372,7 @@ grp_cli() {
     out="$(PATH="$SAFE" "$SAFE/bash" "$SRC" --keep-users 2>&1)"; rc=$?
     check "--keep-users without value: exit code 2" '[ "$rc" -eq 2 ]'
     out="$(PATH="$SAFE" "$SAFE/bash" "$SRC" --help 2>&1)"; rc=$?
-    check "--help: exit code 0 and help text" '[ "$rc" -eq 0 ] && has "Golden image preparation" && has "--terminate-user-sessions"'
+    check "--help: exit code 0 and help text" '[ "$rc" -eq 0 ] && has "Golden image preparation" && has "--keep-users"'
     if [ "$RUNNER_UID" -ne 0 ]; then
         out="$(PATH="$SAFE" "$SAFE/bash" "$SRC" 2>&1)"; rc=$?
         check "non-root: exit code 1 and message" '[ "$rc" -eq 1 ] && has "Must run as root"'
@@ -398,6 +438,7 @@ grp_dryrun_apply_repeat() {
     check "apply: root authorized_keys removed" 'gone root/.ssh/authorized_keys'
     check "apply: SSH host keys, .pub and cert removed (default)" 'gone etc/ssh/ssh_host_ed25519_key etc/ssh/ssh_host_ed25519_key.pub etc/ssh/ssh_host_ed25519_key-cert.pub'
     check "apply: sshd_config and .bash_profile untouched" 'kept etc/ssh/sshd_config && grep -q profile "$FX/root/.bash_profile"'
+    check "apply: no drop-in created when policy already met" 'gone "$DROPIN"'
     check "apply: no sudoers temp or backup files left" '! compgen -G "$FX/etc/sudoers.d/*.golden-*" >/dev/null && ! compgen -G "$FX/run/.sudoers-bak.*" >/dev/null'
     check "apply: rsyslog, journald stopped, audit disabled" 'called "^systemctl stop .*rsyslog" && called "^systemctl stop .*systemd-journald\\.service" && called "^auditctl -e 0"'
     check "apply: self-removal of /root/run" 'gone root/run'
@@ -414,30 +455,31 @@ grp_dryrun_apply_repeat() {
 grp_sessions() {
     echo "== Active sessions and processes"
     active() { fresh; echo "alice pts/0" > "$STATE/who"; echo "7 5000 alice seat0" > "$STATE/sessions"; echo 4242 > "$STATE/procs_5000"; }
-    active; blocked "active session" "Active session/process for 'alice'"
     active; go
-    check "active session: dry-run exits 0 and warns" '[ "$rc" -eq 0 ] && has "--apply will block"'
-    active; apply_no_po --terminate-user-sessions
+    check "active session: dry-run exits 0, warns, alice kept" '[ "$rc" -eq 0 ] && has "--apply terminates it" && user alice && ! called "^pkill"'
+    active; set_opt TERMINATE_USER_SESSIONS 0; blocked "active session with TERMINATE_USER_SESSIONS=0" "Active session/process for 'alice'"
+    active; apply_no_po
     check "terminate: exit code 0, alice removed" '[ "$rc" -eq 0 ] && ! user alice'
     check "terminate: loginctl and pkill used" 'called "^loginctl terminate-user alice" && called "^pkill -TERM -u 5000"'
-    active; STUB_UNKILLABLE=1 go --apply --terminate-user-sessions
+    active; STUB_UNKILLABLE=1 go --apply
     check "unkillable process: exit 1, alice kept" '[ "$rc" -eq 1 ] && user alice && kept home/alice root/.ssh/authorized_keys'
     check "unkillable process: SIGKILL tried, no poweroff" 'called "^pkill -KILL -u 5000" && ! called "^poweroff"'
     fresh; SUDO_USER=alice blocked "SUDO_USER" "matches SUDO_USER"
-    fresh; SUDO_USER=alice blocked "SUDO_USER with --terminate-user-sessions" "matches SUDO_USER" --terminate-user-sessions
+    check "SUDO_USER message hints systemd-run" 'has "systemd-run"'
+    active; apply_no_po --terminate-user-sessions
+    check "--terminate-user-sessions is still accepted" '[ "$rc" -eq 0 ] && ! user alice'
 }
 
 grp_procs_lock() {
     echo "== Regressions: real UID processes, pgrep errors, ancestor PID"
     fresh; echo 4243 > "$STATE/ruprocs_5000"
-    blocked "process with target real UID only" "ruid-pids: [4243]"
-    fresh; echo 4243 > "$STATE/ruprocs_5000"
-    apply_no_po --terminate-user-sessions
+    apply_no_po
+    check "real UID process: reported" 'has "ruid-pids: [4243]"'
     check "real UID process: pkill -U used, alice removed" '[ "$rc" -eq 0 ] && called "^pkill -TERM -U 5000" && [ ! -e "$STATE/ruprocs_5000" ] && ! user alice'
     fresh; STUB_PGREP_RC=2 blocked "pgrep error" "pgrep-euid-error(rc=2)"
-    fresh; STUB_PGREP_RC=2 go --apply --terminate-user-sessions
-    check "pgrep error with --terminate: exit 1, reported" '[ "$rc" -eq 1 ] && has "pgrep failed checking processes"'
-    check "pgrep error with --terminate: nothing of the users removed" 'user alice && user bob && ! called "^userdel" && kept home/alice/.ssh/authorized_keys var/spool/cron/alice root/.ssh/authorized_keys'
+    fresh; STUB_PGREP_RC=2 go --apply
+    check "pgrep error: exit 1, reported" '[ "$rc" -eq 1 ] && has "pgrep failed checking processes"'
+    check "pgrep error: nothing of the users removed" 'user alice && user bob && ! called "^userdel" && kept home/alice/.ssh/authorized_keys var/spool/cron/alice root/.ssh/authorized_keys'
     if [ "$RUNNER_UID" -ne 0 ]; then
         fresh
         printf 'owner:x:%s:%s::/home/owner:/bin/bash\n' "$RUNNER_UID" "$RUNNER_UID" >> "$FX/etc/passwd"
@@ -456,42 +498,156 @@ grp_procs_lock() {
     check "busy lock: nothing changed" '[ "$before" = "$(snapshot)" ]'
 }
 
-grp_ssh_guards_a() {
-    echo "== Root SSH lockout guards (sshd -T: directives)"
-    sshd_blocked "PermitRootLogin no" "PermitRootLogin is 'no'" "permitrootlogin no"
-    sshd_blocked "forced-commands-only" "PermitRootLogin is 'forced-commands-only'" "permitrootlogin forced-commands-only"
-    fresh; STUB_FAIL=sshd blocked "sshd -T failure" "sshd"
-    sshd_blocked "DenyUsers root" "DenyUsers blocks root" "denyusers root"
-    sshd_blocked "two DenyUsers lines" "DenyUsers blocks root" "denyusers alice" "denyusers root"
-    sshd_blocked "DenyUsers !root *" "DenyUsers blocks root" "denyusers !root" "denyusers *"
-    fresh; set_sshd "allowusers *" "allowusers !root"; apply_no_po
-    check "AllowUsers * !root: allows root" '[ "$rc" -eq 0 ] && ! user alice'
-    sshd_blocked "AllowUsers alice" "AllowUsers excludes root" "allowusers alice"
+grp_ssh_policy_a() {
+    echo "== SSH policy 1.6.0: compliant, drop-in creation, dry-run, repeat"
+    fresh
+    sed -i '/^\(alice\|bob\):/d' "$FX/etc/passwd"
+    put etc/ssh/sshd_config.d/00-complianceascode-hardening.conf <<< 'PermitRootLogin no'
+    apply_no_po
+    check "policy already met + no users: exit code 0" '[ "$rc" -eq 0 ]'
+    check "policy already met: drop-in not created" 'gone "$DROPIN"'
+    check "policy already met: CIS drop-in untouched" 'grep -qxF "PermitRootLogin no" "$FX/etc/ssh/sshd_config.d/00-complianceascode-hardening.conf"'
+
+    fresh
+    set_sshd "permitrootlogin yes" "passwordauthentication yes" "kbdinteractiveauthentication yes" "pubkeyauthentication no"
+    before="$(snapshot)"; go
+    check "policy unmet dry-run: exit code 0" '[ "$rc" -eq 0 ]'
+    check "policy unmet dry-run: nothing changed, drop-in not created" '[ "$before" = "$(snapshot)" ] && gone "$DROPIN"'
+    check "policy unmet dry-run: mentions planned drop-in" 'has "00-00-one-golden.conf"'
+
+    fresh
+    set_sshd "permitrootlogin yes" "passwordauthentication yes" "kbdinteractiveauthentication yes" "pubkeyauthentication no"
+    put etc/ssh/sshd_config.d/00-complianceascode-hardening.conf <<< 'PermitRootLogin yes'
+    apply_no_po
+    check "policy unmet apply: exit code 0, users removed" '[ "$rc" -eq 0 ] && ! user alice && ! user bob'
+    check "policy unmet apply: drop-in created with mode 0600" '[ -f "$FX/$DROPIN" ] && [ "$(stat -c %a "$FX/$DROPIN")" = 600 ]'
+    check "policy unmet apply: drop-in holds all 4 policy directives" \
+        'grep -qi "^PermitRootLogin no$" "$FX/$DROPIN" && grep -qi "^PasswordAuthentication no$" "$FX/$DROPIN" && grep -qi "^KbdInteractiveAuthentication no$" "$FX/$DROPIN" && grep -qi "^PubkeyAuthentication yes$" "$FX/$DROPIN"'
+    check "policy unmet apply: no FAIL, sshd not reloaded" '! has "  FAIL  " && ! called "^systemctl (reload|restart).*sshd"'
+
+    make_script; : > "$LOG"
+    cp "$FX/$DROPIN" "$GDIR/dropin.orig"
+    apply_no_po
+    check "repeat with drop-in: exit code 0, drop-in unchanged" '[ "$rc" -eq 0 ] && cmp_file "$GDIR/dropin.orig" "$DROPIN" && ! has "  FAIL  "'
+
+    fresh
+    STUB_CORRUPT_SSHD=1 go --apply
+    check "policy corrupted mid-run: verify FAIL, exit 1" '[ "$rc" -eq 1 ] && has "  FAIL  " && has "SSH policy"'
+    check "policy corrupted mid-run: key and script kept, no poweroff" 'kept root/.ssh/authorized_keys root/run && ! called "^poweroff"'
 }
 
-grp_ssh_guards_b() {
-    echo "== Root SSH lockout guards (sshd -T: groups, auth, glob, R12)"
-    fresh; sed -i 's/^wheel:x:10:alice$/wheel:x:10:root,alice/' "$FX/etc/group"
-    set_sshd "denygroups wheel"; blocked "DenyGroups supplementary group wheel" "DenyGroups blocks root"
-    fresh; sed -i 's/^wheel:x:10:alice$/wheel:x:10:root,alice/' "$FX/etc/group"
-    set_sshd "allowgroups wheel"; apply_no_po
-    check "AllowGroups supplementary group wheel: allows root" '[ "$rc" -eq 0 ] && ! user alice'
-    fresh; rm -rf "$FX/etc/one-context.d"
-    STUB_NO_ONECTX=1 blocked "no one-context" "no viable root SSH authentication"
+grp_ssh_policy_b() {
+    echo "== SSH policy 1.6.0: rollback, Match, pre-flight guards, warnings"
+    fresh; echo "permitrootlogin yes" > "$STATE/sshd_pre"
+    blocked "policy unmet above Include" "00-00-one-golden.conf"
+    check "policy unmet above Include: drop-in removed" 'gone "$DROPIN"'
+
+    fresh; printf 'Match User root\n    PermitRootLogin yes\n' >> "$FX/etc/ssh/sshd_config"
+    blocked "Match User root with policy directive" "Match"
+    check "Match User root: drop-in removed" 'gone "$DROPIN"'
+
+    fresh; printf 'Match Group wheel\n    PasswordAuthentication=yes\n' | put etc/ssh/sshd_config.d/50-match.conf
+    blocked "Match Group wheel with PasswordAuthentication=" "Match"
+    check "Match Group wheel: drop-in removed" 'gone "$DROPIN"'
+
+    fresh; printf 'Match all\n    "ChallengeResponseAuthentication" "yes"\n' | put etc/ssh/sshd_config.d/50-match.conf
+    blocked "Match all with quoted ChallengeResponseAuthentication" "Match"
+    check "Match all: drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    printf 'Match User bob\n    X11Forwarding no\n' | put etc/ssh/sshd_config.d/10-match.conf
+    printf 'PermitRootLogin no\n' | put etc/ssh/sshd_config.d/20-global.conf
+    apply_no_po
+    check "harmless Match + per-file reset: exit 0, users removed, no drop-in" '[ "$rc" -eq 0 ] && ! user alice && ! user bob && gone "$DROPIN"'
+
+    fresh; STUB_FAIL=sshd blocked "sshd -G failure" "sshd"
+    fresh; rm -rf "$FX/etc/one-context.d"; STUB_NO_ONECTX=1 blocked "no one-context" "one-context"
     fresh; STUB_SSHD_ENABLED=masked blocked "sshd masked" "sshd.service is masked"
-    fresh; rm -rf "$FX/etc/one-context.d"
-    set_sshd "permitrootlogin yes" "pubkeyauthentication no" "passwordauthentication yes"
-    sed -i 's#^root:!!:#root:$6$salt$hashroot:#' "$FX/etc/shadow"
-    STUB_NO_ONECTX=1 apply_no_po
-    check "root password path: guard passes without one-context" '[ "$rc" -eq 0 ] && has "pubkey_viable=0, password_viable=1" && ! user alice'
-    mkdir -p "$W/globdir"; : > "$W/globdir/alice"; : > "$W/globdir/bob"
-    cd "$W/globdir" || exit 1
-    sshd_blocked "DenyUsers * (glob safety)" "DenyUsers blocks root" "denyusers *"
+
+    fresh; set_sshd "allowgroups wheel"
+    apply_no_po
+    check "AllowGroups set: warning logged, exit 0, no drop-in" '[ "$rc" -eq 0 ] && has "[WARN]" && has "allowgroups" && gone "$DROPIN"'
+
     fresh; apply_no_po --keep-users '*'
     check "KEEP_USERS='*': keeps nobody extra, alice and bob removed" '[ "$rc" -eq 0 ] && ! user alice && ! user bob'
-    cd "$HERE" || exit 1
-    fresh; set_opt REMOVE_LOCAL_USERS 0; set_opt REMOVE_ROOT_AUTHORIZED_KEYS 0; set_sshd "permitrootlogin no"
-    blocked "both toggles 0, PermitRootLogin no (R12)" "PermitRootLogin is 'no'"
+
+    fresh; set_opt REMOVE_LOCAL_USERS 0; set_opt REMOVE_ROOT_AUTHORIZED_KEYS 0
+    rm -rf "$FX/etc/one-context.d"; STUB_NO_ONECTX=1 blocked "both toggles 0, no one-context" "one-context"
+}
+
+grp_ssh_policy_c() {
+    echo "== SSH policy 1.6.0: sshd -G -dd (symlinks, Include, Match repeat, pre-existing drop-in)"
+    fresh
+    printf 'Match User root\n    PermitRootLogin yes\n' | put etc/ssh_extra/r.conf
+    ln -s "$FX/etc/ssh_extra/r.conf" "$FX/etc/ssh/sshd_config.d/99-link.conf"
+    blocked "symlinked drop-in with Match User root" "Match block"
+    check "symlinked drop-in: policy drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    printf 'Match User root\n    PermitRootLogin yes\n' | put etc/ssh_extra/r.conf
+    printf '\nInclude /etc/ssh_extra/*.conf\n' >> "$FX/etc/ssh/sshd_config"
+    blocked "custom Include with Match User root" "Match block"
+    check "custom Include: policy drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    printf 'PermitRootLogin yes\n' | put etc/ssh_extra/r.conf
+    printf '\nMatch User root\n    Include /etc/ssh_extra/r.conf\n' >> "$FX/etc/ssh/sshd_config"
+    blocked "Include inside Match block" "Match block"
+    check "Include inside Match: policy drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    printf 'Match User root\n    PermitRootLogin no\n    PasswordAuthentication no\n' | put etc/ssh/sshd_config.d/50-repeat.conf
+    apply_no_po
+    check "Match repeating policy values: exit 0, users removed, no drop-in" '[ "$rc" -eq 0 ] && ! user alice && ! user bob && gone "$DROPIN"'
+
+    fresh
+    printf 'PermitRootLogin yes\n' | put "$DROPIN"
+    chmod 0644 "$FX/$DROPIN"
+    blocked "pre-existing drop-in with unmet policy" "was not written by this script"
+    check "foreign drop-in: kept as it was" 'grep -qx "PermitRootLogin yes" "$FX/$DROPIN"'
+
+    fresh
+    set_sshd "passwordauthentication yes"
+    printf '# Written by one-golden\nPermitRootLogin yes\nPasswordAuthentication yes\n' | put "$DROPIN"
+    chmod 0644 "$FX/$DROPIN"
+    apply_no_po
+    check "own drop-in edited by hand: rewritten with the policy, mode 0600" '[ "$rc" -eq 0 ] && grep -qx "PermitRootLogin no" "$FX/$DROPIN" && ! grep -q yes$ <(grep -v Pubkey "$FX/$DROPIN") && [ "$(stat -c %a "$FX/$DROPIN")" = 600 ]'
+
+    fresh
+    rm -rf "$FX/etc/ssh/sshd_config.d"
+    apply_no_po
+    check "valid image without sshd_config.d: exit 0, users removed" '[ "$rc" -eq 0 ] && ! user alice && ! user bob'
+
+    fresh
+    printf 'Match User root\n    SkeyAuthentication yes\n' | put etc/ssh/sshd_config.d/50-skey.conf
+    blocked "Match with SkeyAuthentication" "Match block"
+    check "Match with SkeyAuthentication: drop-in removed" 'gone "$DROPIN"'
+
+    for opts in 'OPTIONS="-o PermitRootLogin=yes"' 'OPTIONS="-f /etc/ssh/alt"'; do
+        fresh
+        printf '%s\n' "$opts" | put etc/sysconfig/sshd
+        blocked "sysconfig sshd $opts" "sshd start options can override the SSH policy"
+        check "sysconfig sshd $opts: drop-in removed" 'gone "$DROPIN"'
+    done
+
+    fresh
+    printf 'OPTIONS="-4 --foo"\n' | put etc/sysconfig/sshd
+    apply_no_po
+    check "sysconfig sshd OPTIONS=-4 --foo: exit 0, users removed, no drop-in" '[ "$rc" -eq 0 ] && ! user alice && ! user bob && gone "$DROPIN"'
+
+    fresh
+    printf '[Service]\nExecStart=/usr/sbin/sshd -D -o PermitRootLogin=yes\n' > "$STATE/sshd_unit"
+    blocked "sshd.service ExecStart with -o" "sshd start options can override the SSH policy"
+    check "sshd.service ExecStart with -o: drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    printf '[Service]\nEnvironmentFile=-/root/sshd-opts\nExecStart=/usr/sbin/sshd -D $OPTIONS\n' > "$STATE/sshd_unit"
+    blocked "sshd.service extra EnvironmentFile" "sshd start options can override the SSH policy"
+    check "sshd.service extra EnvironmentFile: drop-in removed" 'gone "$DROPIN"'
+
+    fresh
+    STUB_FAIL_SSHD_UNIT=1 blocked "unreadable sshd.service unit" "Cannot read the sshd.service unit"
+    check "unreadable sshd.service unit: drop-in removed" 'gone "$DROPIN"'
 }
 
 grp_accounts_poweroff() {
@@ -691,7 +847,7 @@ grp_homes_cron() {
 
 TEST_GROUPS=(
     grp_cli grp_dryrun_apply_repeat grp_sessions grp_procs_lock
-    grp_ssh_guards_a grp_ssh_guards_b grp_accounts_poweroff
+    grp_ssh_policy_a grp_ssh_policy_b grp_ssh_policy_c grp_accounts_poweroff
     grp_audit_errors grp_settings_self grp_sudoers_a grp_sudoers_b grp_homes_cron
 )
 
