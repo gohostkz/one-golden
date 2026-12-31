@@ -1,10 +1,11 @@
 #!/bin/bash
-# Golden image preparation for AlmaLinux 10. Version 1.6.0.
+# Golden image preparation for AlmaLinux 10. Version 1.7.0.
 #
 # Without arguments: dry-run, prints what would be done, changes nothing.
 # Apply cleanup:     bash /root/run/prepare-golden-image.sh --apply
 # Skip power off:    bash /root/run/prepare-golden-image.sh --apply --no-poweroff
 # Keep users:        bash /root/run/prepare-golden-image.sh --apply --keep-users u1,u2
+# Lock root:         bash /root/run/prepare-golden-image.sh --apply --lock-root-password
 # Help:              bash /root/run/prepare-golden-image.sh --help
 #
 # Removes regular local users (except root, system/service accounts, and KEEP_USERS)
@@ -12,24 +13,28 @@
 # Removes SSH host keys (/etc/ssh/ssh_host_*; set REMOVE_SSH_HOST_KEYS=0 to keep),
 # /var/lib/systemd/credential.secret, /root/.ssh/id_*, and /root/.ssh/known_hosts*.
 # Access to the image comes only from OpenNebula context (USERNAME, SSH_PUBLIC_KEY, sudo).
-# Sets the sshd policy (root login and password login closed, key login on) before any change,
-# through one drop-in that is written only when the policy is not already in effect.
-# Kept by default: one-context, CONTEXT ISO, hostname, rpmdb, the sshd policy.
+# Needs the OneContext extension of this project (directory one-context next to the script, or already
+# installed): it puts the context user into the group sshusers, the only one that sshd lets in.
+# Sets the sshd policy (root and password login closed, keys only, AllowGroups sshusers) through one
+# drop-in and comments out conflicting settings in the other sshd files, before anything is deleted.
+# Kept by default: one-context, CONTEXT ISO, rpmdb, the root password, the sshd policy.
 #
-# Order: pre-flight (sshd, one-context, sessions) -> sshd policy -> local user removal -> dnf clean ->
-# journald rotate/vacuum -> stop daemons -> journals -> /var/log & login DBs ->
-# /tmp & /var/tmp -> artifacts & histories -> account backups & dnf history ->
-# network/entropy/AIDE/machine-id -> root history -> verification ->
-# late root authorized_keys removal -> self-removal -> poweroff.
+# Order: pre-flight -> OneContext extension and sshd policy -> local user removal -> dnf clean ->
+# journald rotate/vacuum -> stop daemons -> journals, logs, login DBs, /tmp, histories -> artifacts ->
+# account backups & dnf history -> network/hostname/entropy/AIDE/machine-id -> verification ->
+# late root authorized_keys removal -> self-removal -> final stage.
+# The final stage runs outside of every login session: it kills all terminals (a shell that gets
+# SIGHUP at power off would write its history again), cleans and verifies once more and powers off
+# without the usual service shutdown, so nothing is written after the check.
 #
-# Exit codes: 0 = clean and verified, 1 = error or verification FAIL, 2 = bad argument.
-# NOTE: On poweroff failure, cleanup and self-removal have already completed; power off manually.
+# Exit codes: 0 = clean and verified (final stage started), 1 = error or verification FAIL,
+# 2 = bad argument. Result of the final stage: the VM is off, or /run/one-golden-final.log says why not.
 
 # shellcheck disable=SC2329  # helper functions are invoked indirectly via verify_fn
 set -u
 set -o pipefail
 
-VERSION="1.6.0"
+VERSION="1.7.0"
 
 # Path prefix (always empty on real hosts; overridden ONLY in test.sh's isolated copy)
 ROOT_PREFIX=""
@@ -43,6 +48,8 @@ CLEAN_NM_PROFILE=1             # remove all /etc/NetworkManager/system-connectio
 CLEAN_AIDE_DB=1                # remove the AIDE database (reinitialise on clones)
 REMOVE_SELF=1                  # after a successful cleanup remove this script (and /root/run if inside it)
 REMOVE_ROOT_AUTHORIZED_KEYS=1  # remove /root/.ssh/authorized_keys (after verification passes)
+RESET_HOSTNAME=1               # remove /etc/hostname (clones get SET_HOSTNAME from the context, else localhost)
+LOCK_ROOT_PASSWORD=0           # 1 locks the root password (--lock-root-password): clones would share its hash
 REMOVE_SSH_HOST_KEYS=1         # 1 removes /etc/ssh/ssh_host_* so clones regenerate unique keys; 0 keeps them
 POWEROFF=1                     # power off after a clean, verified run (--no-poweroff sets 0)
 
@@ -56,6 +63,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --apply)                   APPLY=1 ;;
         --no-poweroff)             POWEROFF=0 ;;
+        --lock-root-password)      LOCK_ROOT_PASSWORD=1 ;;
         --terminate-user-sessions) TERMINATE_USER_SESSIONS=1 ;;   # already the default
         --keep-users|--keep-users=*)
             if [ "$1" = "--keep-users" ]; then
@@ -75,7 +83,7 @@ while [ "$#" -gt 0 ]; do
             exit 0
             ;;
         *)
-            echo "Unknown argument: $1 (expected --apply, --no-poweroff, --terminate-user-sessions, --keep-users <list>, or --help)" >&2
+            echo "Unknown argument: $1 (expected --apply, --no-poweroff, --lock-root-password, --terminate-user-sessions, --keep-users <list>, or --help)" >&2
             exit 2
             ;;
     esac
@@ -110,23 +118,36 @@ fi
 FAILED=0
 VERIFY_FAILED=0
 PREFLIGHT_FAILED=0
-AUDIT_IMMUTABLE=0
+DAEMONS_STOPPED=0         # 1 while logging daemons are stopped (restarted on exit unless the VM powers off)
+PATCH_DIR=""              # directory with the OneContext extension
 TARGET_USERS=()           # entries: "uname:uid:gid:home:shell"
 REMOVED_USERS=()          # snapshot of TARGET_USERS taken before removal (used by verification)
 PRESERVED_USERS=()        # entries: "uname:uid:gid:home:shell"
 PRESERVED_SERVICE_HIGH=() # preserved accounts shown in the report
 PRESERVED_SNAPSHOT=""     # PRESERVED_USERS as text, compared again during verification
 PURGE_DESC=()             # descriptions of purged items, re-checked in step 11
+FINAL_LOG="/run/one-golden-final.log"   # in memory, not part of the image
+FINAL_STOP=( sshd.service crond.service chronyd.service NetworkManager.service )   # they write state or logs
+FINAL_VARS=( FINAL_STOP ROOT_PREFIX APPLY FAILED VERIFY_FAILED PREFLIGHT_FAILED DAEMONS_STOPPED REMOVE_LOCAL_USERS KEEP_USERS
+    RESET_HOSTNAME LOCK_ROOT_PASSWORD REMOVE_SSH_HOST_KEYS TARGET_USERS REMOVED_USERS PRESERVED_USERS
+    PRESERVED_SERVICE_HIGH PRESERVED_SNAPSHOT PURGE_DESC PURGE_SETS SSH_GROUP SSHD_POLICY SSHD_DROPIN AWK_SSHD
+    AWK_SUDOERS SUDO_ACTIVE_RE LOG_ARCHIVE_PRED HISTORY_PRED TMP_KEEP_PRED FINAL_LOG )
 PURGE_SETS=()             # newline-separated absolute patterns for each PURGE_DESC entry
 SUDO_EDITED=()            # sudoers files changed for the current user (rolled back on failure)
 
-# SSH policy of the finished image. The drop-in sorts before the CIS hardening one: the first value wins.
-SSHD_POLICY=( "PermitRootLogin no" "PasswordAuthentication no" "KbdInteractiveAuthentication no" "PubkeyAuthentication yes" )
+# SSH policy of the finished image, the same as in the OneContext extension. The drop-in sorts before
+# the CIS hardening one: the first value wins, but AllowGroups of several files add up.
+SSH_GROUP="sshusers"
+SSHD_POLICY=( "PermitRootLogin no" "PasswordAuthentication no" "KbdInteractiveAuthentication no"
+    "PubkeyAuthentication yes" "AuthenticationMethods publickey" "AllowGroups $SSH_GROUP" )
 SSHD_DROPIN="${ROOT_PREFIX}/etc/ssh/sshd_config.d/00-00-one-golden.conf"
 
 # Shared find predicates (used for cleanup and for verification)
 LOG_ARCHIVE_PRED=( -name '*.gz' -o -name '*.xz' -o -name '*.bz2' -o -regex '.*\.[0-9]+$' -o -name '*-20[0-9][0-9][01][0-9][0-3][0-9]*' )
-HISTORY_PRED=( -name .bash_history -o -name .zsh_history -o -name .sh_history -o -name .python_history -o -name .mysql_history -o -name .psql_history -o -name .viminfo -o -name .lesshst -o -name .wget-hsts )
+# .bash_history and its temporary files, .zsh_history, .python_history, .mysql_history, .psql_history, ...
+HISTORY_PRED=( -name '.*history*' -o -name fish_history -o -name search_history -o -name '.viminfo*' -o -name .lesshst -o -name .wget-hsts )
+POSTFIX_QUEUES=( maildrop incoming active deferred defer bounce corrupt hold flush saved trace )
+POSTFIX_QUEUES=( "${POSTFIX_QUEUES[@]/#//var/spool/postfix/}" )
 TMP_KEEP_PRED=( ! -name 'systemd-private-*' ! -name .X11-unix ! -name .ICE-unix ! -name .font-unix ! -name .XIM-unix ! -name lost+found )
 # A sudoers line is active unless it is a comment; "#include", "@include" and "#<uid>" rules are active
 SUDO_ACTIVE_RE='^[[:space:]]*([^#[:space:]]|[#@]include(dir)?[[:space:]]|#[0-9]+([[:space:]]|$))'
@@ -234,6 +255,18 @@ purge_verify() {
     [ -n "$left" ] || return 0
     printf '    still present: %s\n' "$left"
     return 1
+}
+
+# Remove everything recorded by purge once more
+purge_again() {
+    local set path
+    local -a patterns=()
+    for set in "${PURGE_SETS[@]}"; do
+        mapfile -t patterns <<< "$set"
+        while IFS= read -r path; do
+            act_cmd rm -rf --one-file-system -- "$path"
+        done < <(purge_expand "${patterns[@]}")
+    done
 }
 
 # Truncate one file without following symlinks
@@ -395,6 +428,49 @@ sshd_config_dump() {
     sshd -G -dd 2>&1 | tr -d '\r'
 }
 
+# Shared awk code: conflict(raw) is 1 if the line sets a policy keyword (or its old name) to another
+# value, or is an AllowUsers line; it also keeps in_match. "Key value", "Key=value" and quotes are equal.
+# shellcheck disable=SC2016  # awk code, not shell expansions
+AWK_SSHD='
+    BEGIN {
+        n = split(tolower(policy), item, "|")
+        for (i = 1; i < n; i++) { split(item[i], word, " "); want[word[1]] = item[i] }
+        alias["challengeresponseauthentication"] = alias["skeyauthentication"] = "kbdinteractiveauthentication"
+        alias["dsaauthentication"] = "pubkeyauthentication"
+    }
+    FNR == 1 { in_match = 0 }
+    function conflict(raw,    line, word) {
+        line = tolower(raw); gsub(/[="[:space:]]+/, " ", line); gsub(/^ | $/, "", line)
+        split(line, word, " ")
+        if (word[1] == "match") in_match = 1
+        if (word[1] == "allowusers") return 1
+        if (word[1] in alias) { sub(/^[^ ]+/, alias[word[1]], line); word[1] = alias[word[1]] }
+        return (word[1] in want) && line != want[word[1]]
+    }
+'
+
+# Regular files under /etc/ssh that sshd reads and that set something else than the policy
+# outside of Match blocks (our own drop-in is compared as a whole elsewhere)
+sshd_conflicting_files() {
+    local conf f
+    conf="$(sshd_config_dump)" || return 1
+    while IFS= read -r f; do
+        [ "$f" != "$SSHD_DROPIN" ] && [ -f "$f" ] && [ ! -L "$f" ] && [[ "$f" == "${ROOT_PREFIX}/etc/ssh/"* ]] || continue
+        awk -v policy="$(printf '%s|' "${SSHD_POLICY[@]}")" "$AWK_SSHD"'
+            conflict($0) && !in_match { found = 1 }
+            END { exit !found }' "$f" && printf '%s\n' "$f"
+    done < <(sed -n 's/^debug2: load_server_config: filename //p' <<< "$conf" | sort -u)
+    return 0
+}
+
+# Comment out the conflicting lines of one file. Written through the same inode: mode and label stay.
+sshd_comment_conflicts() {
+    local new
+    new="$(awk -v policy="$(printf '%s|' "${SSHD_POLICY[@]}")" "$AWK_SSHD"'
+        conflict($0) && !in_match { print "# one-golden, replaced by 00-00-one-golden.conf: " $0; next }
+        { print }' "$1")" && [ -n "$new" ] && printf '%s\n' "$new" > "$1"
+}
+
 # 0 if the SSH policy is in effect. The dump leaves out Match blocks for specific users or groups,
 # so a Match block may only repeat policy values: another value, or an Include, is a violation.
 sshd_policy_ok() {
@@ -410,15 +486,16 @@ sshd_policy_ok() {
             result=1
         fi
     done
+    hits="$(grep -iE '^allow(users|groups) ' <<< "$conf" | grep -vixF "AllowGroups $SSH_GROUP" | tr '\n' ';')"
+    if [ -n "$hits" ]; then
+        log_warn "Other SSH access lists are in effect: $hits"
+        result=1
+    fi
 
     mapfile -t files < <(sed -n 's/^debug2: load_server_config: filename //p' <<< "$conf")
-    if [ "${#files[@]}" -eq 0 ] || ! hits="$(awk -v policy="$(printf '%s|' "${SSHD_POLICY[@],,}")" '
-        FNR == 1 { in_match = 0 }
-        { line = tolower($0); gsub(/[="[:space:]]+/, " ", line); gsub(/^ | $/, "", line) }
-        line ~ /^match / { in_match = 1 }
-        in_match && line ~ /^(include|permitrootlogin|passwordauthentication|kbdinteractiveauthentication|challengeresponseauthentication|skeyauthentication|pubkeyauthentication|dsaauthentication) / {
-            if (index("|" policy, "|" line "|") == 0) print FILENAME ": " $0
-        }' "${files[@]}")"; then
+    if [ "${#files[@]}" -eq 0 ] || ! hits="$(awk -v policy="$(printf '%s|' "${SSHD_POLICY[@]}")" "$AWK_SSHD"'
+        (conflict($0) || tolower($0) ~ /^[[:space:]]*include[[:space:]="]/) && in_match { print FILENAME ": " $0 }
+        ' "${files[@]}")"; then
         log_error "Cannot read the sshd configuration files"
         return 1
     fi
@@ -442,10 +519,10 @@ sshd_policy_ok() {
     return "$result"
 }
 
-# The image is reachable only through the user that one-context creates on deployment, so sshd
-# must be able to start and one-context must be installed. The policy itself is set later.
+# The image is reachable only through the user that one-context creates on deployment, so sshd must
+# be able to start, one-context must be installed and our extension must be at hand.
 check_ssh_preflight() {
-    local conf state limits
+    local conf state limits d
     state="$(systemctl is-enabled sshd.service 2>/dev/null || true)"
     case "$state" in
         disabled|masked|masked-runtime) pfail "sshd.service is $state" ;;
@@ -453,38 +530,63 @@ check_ssh_preflight() {
     if ! has_one_context; then
         pfail "one-context is not installed: a deployed VM would get no user, SSH key or sudo rights"
     fi
+    for d in "${SCRIPT_DIR}/one-context" "${ROOT_PREFIX}/usr/local/lib/one-golden"; do
+        if [ -f "$d/install-patch.sh" ] && [ -f "$d/loc-23-one-golden-access" ]; then
+            PATCH_DIR="$d"
+            break
+        fi
+    done
+    if [ -z "$PATCH_DIR" ]; then
+        pfail "The OneContext extension is missing: unpack the whole release, so that the directory one-context is next to this script. Without it sshd would refuse the context user (AllowGroups $SSH_GROUP)"
+    fi
     if ! conf="$(sshd_config_dump)"; then
         pfail "sshd -G failed (sshd missing or configuration invalid)"
         return
     fi
-    limits="$(grep -E '^(allow|deny)(users|groups) ' <<< "$conf" | tr '\n' ';')"
-    [ -z "$limits" ] || log_warn "sshd limits who can log in; the context user must match: $limits"
+    limits="$(grep -E '^deny(users|groups) ' <<< "$conf" | tr '\n' ';')"
+    [ -z "$limits" ] || log_warn "sshd refuses some users; the context user must not match: $limits"
 }
 
-# Enforce the SSH policy with one drop-in, only if the configuration does not already provide it.
+# Install the OneContext extension and enforce the SSH policy: our drop-in with exactly the text that
+# the extension writes on a new VM, and no conflicting setting in any other file. The previous files
+# are kept as a backup (one-golden-patch rollback) and restored here if the result is not right.
 # sshd is not reloaded: open sessions stay, the policy applies from the next boot.
 ensure_ssh_policy() {
-    local marker="# Written by one-golden"
-    if sshd_policy_ok; then
+    local want list f
+    local -a conflicts=()
+    act_cmd bash "$PATCH_DIR/install-patch.sh" install || return 1
+    if ! want="$(bash "$PATCH_DIR/loc-23-one-golden-access" policy)" || ! list="$(sshd_conflicting_files)"; then
+        fail "cannot read the SSH policy or the sshd configuration"
+        return 1
+    fi
+    if ! grep -q "^${SSH_GROUP}:" "${ROOT_PREFIX}/etc/group"; then
+        act_cmd groupadd -r "$SSH_GROUP" || return 1
+    fi
+    if [ -z "$list" ] && [ ! -L "$SSHD_DROPIN" ] && [ "$(cat -- "$SSHD_DROPIN" 2>/dev/null)" = "$want" ] && sshd_policy_ok; then
         log_info "SSH policy is already in effect"
         return 0
     fi
+    [ -z "$list" ] || mapfile -t conflicts <<< "$list"
+    for f in "${conflicts[@]}"; do
+        log_info "Conflicting SSH settings will be commented out in $f"
+    done
     if [ "$APPLY" -eq 0 ]; then
         echo "  [dry-run] write $SSHD_DROPIN: ${SSHD_POLICY[*]}"
         return 0
     fi
-    if ! path_is_absent "$SSHD_DROPIN" && ! grep -qxF -- "$marker" "$SSHD_DROPIN"; then
-        fail "$SSHD_DROPIN was not written by this script and the SSH policy is not in effect; fix it by hand (nothing was changed)"
-        return 1
-    fi
+    act_cmd bash "$PATCH_DIR/install-patch.sh" backup /etc/ssh/sshd_config /etc/ssh/sshd_config.d || return 1
     echo "+ write $SSHD_DROPIN: ${SSHD_POLICY[*]}"
+    for f in "${conflicts[@]}"; do
+        sshd_comment_conflicts "$f" || log_error "Cannot edit $f"
+    done
     rm -f -- "$SSHD_DROPIN"
-    if ( umask 077; printf '%s\n' "$marker" "${SSHD_POLICY[@]}" > "$SSHD_DROPIN" ) && sshd_policy_ok; then
+    [ -d "${SSHD_DROPIN%/*}" ] || mkdir -m 0700 -- "${SSHD_DROPIN%/*}"
+    if ( umask 077; printf '%s\n' "$want" > "$SSHD_DROPIN" ) && sshd_policy_ok; then
         restorecon -- "$SSHD_DROPIN" >/dev/null 2>&1 || true
         return 0
     fi
-    rm -f -- "$SSHD_DROPIN"
-    fail "cannot enforce the SSH policy (reasons above); nothing else was changed"
+    act_cmd bash "$PATCH_DIR/install-patch.sh" rollback
+    fail "cannot enforce the SSH policy (reasons above); the sshd files are restored, nothing was deleted"
     return 1
 }
 
@@ -951,7 +1053,198 @@ verify_sudoers_absent() {
     return "$ok"
 }
 
+# Stop the daemons that keep log files open. auditd refuses "systemctl stop", but SIGTERM ends it even
+# when the rules are immutable (enabled=2, CIS Level 2); a clean exit is not restarted by systemd.
+stop_daemons() {
+    local u pid
+    local -a units=()
+    DAEMONS_STOPPED=1
+    pid="$(cat "${ROOT_PREFIX}/run/auditd.pid" 2>/dev/null || true)"
+    if [[ "$pid" =~ ^[0-9]+$ ]] && [ "$(cat "/proc/$pid/comm" 2>/dev/null)" = auditd ]; then
+        act_cmd kill -TERM "$pid" || true
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            [ "$APPLY" -eq 1 ] && [ -d "/proc/$pid" ] || break
+            sleep 0.5
+        done
+    else
+        echo "  - skipped (not running): auditd"
+    fi
+    for u in rsyslog.service systemd-journald.service systemd-journald.socket \
+        systemd-journald-dev-log.socket systemd-journald-audit.socket systemd-random-seed.service; do
+        if ! systemctl cat "$u" >/dev/null 2>&1; then
+            echo "  - skipped (not present): ${u%.*}"
+        elif systemctl is-active --quiet "$u" 2>/dev/null; then
+            units+=( "$u" )
+        fi
+    done
+    if [ "${#units[@]}" -gt 0 ]; then
+        act_cmd systemctl stop "${units[@]}"
+    else
+        echo "  - no active daemon to stop (rsyslog, journald, random-seed)"
+    fi
+}
+
+# A VM that stays on must not run without logs and audit
+restore_daemons() {
+    [ "$DAEMONS_STOPPED" -eq 1 ] && [ "$APPLY" -eq 1 ] || return 0
+    DAEMONS_STOPPED=0
+    systemctl start systemd-journald.socket systemd-journald-dev-log.socket systemd-journald.service 2>/dev/null || true
+    ! systemctl is-enabled --quiet rsyslog.service 2>/dev/null || systemctl start rsyslog.service || true
+    ! systemctl is-enabled --quiet auditd.service 2>/dev/null || systemctl start auditd.service || true
+    log_info "Logging and audit daemons were started again"
+}
+
+# Everything that running sessions and services write again: journals, logs, login databases,
+# temporary files, histories. Used by the main run and once more by the final stage.
+clean_traces() {
+    local d
+    for d in "/var/log/journal" "/run/log/journal"; do
+        find_in "${ROOT_PREFIX}${d}" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
+    done
+    # /var/log/audit is commonly a separate CIS partition, so both are handled with -xdev
+    for d in "/var/log" "/var/log/audit"; do
+        find_in "${ROOT_PREFIX}${d}" -xdev -type f \( "${LOG_ARCHIVE_PRED[@]}" \) -delete
+        find_in "${ROOT_PREFIX}${d}" -xdev -type f ! -name "*.db" ! -name "*.db-wal" ! -name "*.db-shm" \
+            -exec truncate -s 0 -- {} +
+    done
+    for d in "/tmp" "/var/tmp"; do
+        find_in "${ROOT_PREFIX}${d}" -xdev -mindepth 1 -maxdepth 1 "${TMP_KEEP_PRED[@]}" \
+            -exec rm -rf --one-file-system -- {} +
+    done
+    for d in "/root" "/home"; do
+        find_in "${ROOT_PREFIX}${d}" -xdev -maxdepth 5 -type f \( "${HISTORY_PRED[@]}" \) -delete
+    done
+    # Empty root .bash_history with CIS-compliant 0600 mode
+    if [ -L "${ROOT_PREFIX}/root/.bash_history" ]; then
+        fail "refusing to overwrite symlink ${ROOT_PREFIX}/root/.bash_history"
+    elif act_cmd install -m 0600 /dev/null "${ROOT_PREFIX}/root/.bash_history" && [ "$APPLY" -eq 1 ]; then
+        restorecon -- "${ROOT_PREFIX}/root/.bash_history" >/dev/null 2>&1 || true
+    fi
+}
+
+verify_root_hist() {
+    file_exists_and_empty "${ROOT_PREFIX}/root/.bash_history" && \
+    [ "$(stat -c '%a' "${ROOT_PREFIX}/root/.bash_history" 2>/dev/null)" = "600" ]
+}
+verify_ssh_host_kept() {
+    # Only when REMOVE_SSH_HOST_KEYS=0: at least one host private key must remain
+    compgen -G "${ROOT_PREFIX}/etc/ssh/ssh_host_*_key" >/dev/null
+}
+verify_log_archives() {
+    local lr
+    for lr in "/var/log" "/var/log/audit"; do
+        no_matching_files "${ROOT_PREFIX}${lr}" -xdev -type f \( "${LOG_ARCHIVE_PRED[@]}" \) || return 1
+    done
+    return 0
+}
+verify_no_histories() {
+    local d
+    for d in "/root" "/home"; do
+        no_matching_files "${ROOT_PREFIX}${d}" -xdev -maxdepth 5 -type f \( "${HISTORY_PRED[@]}" \) ! -empty || return 1
+    done
+    return 0
+}
+verify_hosts() {
+    ! grep -q '# one-contextd$' "${ROOT_PREFIX}/etc/hosts" 2>/dev/null
+}
+verify_root_locked() {
+    grep -qE '^root:[!*]' "${ROOT_PREFIX}/etc/shadow"
+}
+
+# Step 11, repeated by the final stage
+verify_all() {
+    local i
+    verify_fn "root shell history is empty (mode 0600)" verify_root_hist
+    verify_fn "machine-id is empty" file_exists_and_empty "${ROOT_PREFIX}/etc/machine-id"
+    verify_fn "journal directories are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/journal" "${ROOT_PREFIX}/run/log/journal"
+    verify_fn "wtmp, btmp, lastlog are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/wtmp" "${ROOT_PREFIX}/var/log/btmp" "${ROOT_PREFIX}/var/log/lastlog"
+    verify_fn "messages, secure are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/messages" "${ROOT_PREFIX}/var/log/secure"
+    verify_fn "audit.log is empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/audit/audit.log"
+    if [ "$RESET_HOSTNAME" -eq 1 ]; then
+        verify_fn "no host names of this VM in /etc/hosts" verify_hosts
+    fi
+    if [ "$LOCK_ROOT_PASSWORD" -eq 1 ]; then
+        verify_fn "root password is locked" verify_root_locked
+    fi
+    verify_fn "opasswd is empty" all_empty_or_absent "${ROOT_PREFIX}/etc/security/opasswd"
+    verify_fn "rotated and dated log archives are absent" verify_log_archives
+    verify_fn "no non-empty shell or tool history in /root or /home" verify_no_histories
+    if [ "$REMOVE_SSH_HOST_KEYS" -eq 0 ]; then
+        verify_fn "SSH host keys are present (kept)" verify_ssh_host_kept
+    fi
+    for ((i = 0; i < ${#PURGE_DESC[@]}; i++)); do
+        verify_fn "${PURGE_DESC[i]}" purge_verify "$i"
+    done
+    if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
+        verify_fn "no regular local users remain; preserved accounts unchanged" verify_users_removed
+        verify_fn "no individual sudo rules of removed users remain" verify_sudoers_absent
+    fi
+    verify_fn "sudoers syntax is valid (visudo -c)" sudoers_valid
+    verify_fn "SSH policy: no root login, no passwords, keys only, group $SSH_GROUP" sshd_policy_ok
+}
+
+# Kill every process that has a terminal: SIGKILL leaves a shell no chance to write its history
+kill_terminals() {
+    local -a pids=()
+    for _ in 1 2 3; do
+        mapfile -t pids < <(ps -eo pid=,tty=,comm= | awk '$2 != "?" && $3 != "agetty" { print $1 }')
+        [ "${#pids[@]}" -gt 0 ] || return 0
+        echo "+ kill -KILL ${pids[*]}"
+        kill -KILL "${pids[@]}" 2>/dev/null
+        sleep 1
+    done
+    fail "processes with a terminal are still running"
+}
+
+# Final stage, started by start_final_stage in its own systemd unit
+final_stage() {
+    local u
+    FAILED=0
+    VERIFY_FAILED=0
+    step "14. Final stage: close all sessions, clean again, verify, power off"
+    for u in "${FINAL_STOP[@]}"; do
+        ! systemctl is-active --quiet "$u" 2>/dev/null || act_cmd systemctl stop "$u"
+    done
+    kill_terminals
+    stop_daemons
+    clean_traces
+    purge_again
+    verify_all
+    if ! has_errors; then
+        # Deleted data stays in free blocks; trimmed only if the virtual disk supports discard
+        fstrim --all 2>/dev/null || echo "  - fstrim not possible on this disk (not an error)"
+        sync
+        # --force: no service is stopped the usual way, so none writes its state, wtmp or logs again.
+        # systemd still ends all processes and unmounts the file systems.
+        act_cmd systemctl poweroff --force && return 0
+    fi
+    restore_daemons
+    systemctl start "${FINAL_STOP[@]}" 2>/dev/null || true
+    log_error "The final stage failed: the VM stays on and is NOT a finished image."
+    wall "one-golden: final stage failed, this VM is NOT a finished image. See $FINAL_LOG" 2>/dev/null || true
+    return 1
+}
+
+# Hand over to a systemd unit: it survives the end of this session (and of sudo) and has no terminal.
+# The functions and settings are copied, because the script file itself is already removed.
+start_final_stage() {
+    local file="${ROOT_PREFIX}/run/one-golden-final.sh"
+    if ! ( umask 077
+        {
+            printf 'set -u\nset -o pipefail\nexport PATH=%q\n' "$PATH"
+            declare -f
+            declare -p "${FINAL_VARS[@]}"
+            echo final_stage
+        } > "$file" ); then
+        fail "cannot write $file"
+        return 1
+    fi
+    act_cmd systemd-run --quiet --collect --unit=one-golden-final -p "StandardOutput=truncate:$FINAL_LOG" \
+        -p StandardError=inherit /bin/bash "$file"
+}
+
 # ---------------------------------------------------------------
+trap restore_daemons EXIT
 log_info "Mode: $([ "$APPLY" -eq 1 ] && echo APPLY || echo DRY-RUN) (version $VERSION)"
 
 step "0. Inventory and pre-flight checks (read-only)"
@@ -978,6 +1271,13 @@ echo "  authorized_keys: $ak_lines lines ($([ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq
 
 ssh_host_count="$(compgen -G "${ROOT_PREFIX}/etc/ssh/ssh_host_*" | wc -l || true)"
 echo "  ssh host keys: ${ssh_host_count:-0} files ($([ "$REMOVE_SSH_HOST_KEYS" -eq 1 ] && echo 'removed in step 10' || echo 'kept'))"
+if grep -q '^root:\$' "${ROOT_PREFIX}/etc/shadow" 2>/dev/null; then
+    if [ "$LOCK_ROOT_PASSWORD" -eq 1 ]; then
+        echo "  root password: set (locked in step 9)"
+    else
+        log_warn "root has a password: it stays valid on the console of every clone, and all clones share its hash (--lock-root-password locks it)"
+    fi
+fi
 echo "  one-context detected: $(has_one_context && echo yes || echo no)"
 
 if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
@@ -1016,8 +1316,18 @@ if [ "$PREFLIGHT_FAILED" -gt 0 ]; then
 fi
 
 # ---------------------------------------------------------------
-step "0b. SSH policy: no root login, no passwords, keys only"
-ensure_ssh_policy || exit 1
+step "0b. OneContext extension and SSH policy: no root login, no passwords, keys only, group $SSH_GROUP"
+if [ -n "$PATCH_DIR" ]; then
+    ensure_ssh_policy || exit 1
+fi
+if [ -n "$KEEP_USERS" ]; then
+    # sshd lets in only this group: without it a kept user would lose access
+    for row in "${PRESERVED_USERS[@]}"; do
+        if is_in_keep_users "${row%%:*}" && [[ "$row" != root:* ]]; then
+            act_cmd usermod -aG "$SSH_GROUP" -- "${row%%:*}" || true
+        fi
+    done
+fi
 
 # ---------------------------------------------------------------
 step "1. Regular local users removal (system/service accounts and root preserved)"
@@ -1106,81 +1416,38 @@ fi
 
 # ---------------------------------------------------------------
 step "4. Stop daemons that keep files open (systemd-random-seed saves its seed on stop)"
-if command -v auditctl >/dev/null 2>&1; then
-    audit_status="$(auditctl -s 2>/dev/null || true)"
-    if printf '%s\n' "$audit_status" | grep -qE '^enabled[[:space:]]+2([[:space:]]|$)'; then
-        AUDIT_IMMUTABLE=1
-        log_warn "auditd is in immutable mode (enabled=2, CIS Level 2); cannot disable without reboot — skipping 'auditctl -e 0'"
-    elif printf '%s\n' "$audit_status" | grep -qE '^enabled[[:space:]]+0([[:space:]]|$)'; then
-        log_info "auditd already disabled (enabled=0)"
-    else
-        act_cmd auditctl -e 0
-    fi
-else
-    echo "  - skipped (not present): auditd (auditctl)"
-fi
-
 if command -v systemctl >/dev/null 2>&1; then
-    stop_units=()
-    for u in rsyslog.service systemd-journald.service systemd-journald.socket \
-        systemd-journald-dev-log.socket systemd-journald-audit.socket systemd-random-seed.service; do
-        if ! systemctl cat "$u" >/dev/null 2>&1; then
-            echo "  - skipped (not present): ${u%.*}"
-        elif systemctl is-active --quiet "$u" 2>/dev/null; then
-            stop_units+=( "$u" )
-        fi
-    done
-    if [ "${#stop_units[@]}" -gt 0 ]; then
-        act_cmd systemctl stop "${stop_units[@]}"
-    else
-        echo "  - no active daemon to stop (rsyslog, journald, random-seed)"
-    fi
+    stop_daemons
 else
     echo "  - skipped (not present): systemctl"
 fi
 
 # ---------------------------------------------------------------
-step "5. Journal directories and rsyslog cursor state"
-find_in "${ROOT_PREFIX}/var/log/journal" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
-find_in "${ROOT_PREFIX}/run/log/journal" -xdev -mindepth 1 -maxdepth 1 -exec rm -rf --one-file-system -- {} +
-purge "rsyslog imjournal state absent" "/var/lib/rsyslog/imjournal.state"
+step "5. Journals, logs, temporary files, shell and tool histories"
+purge "anaconda installation log absent" "/var/log/anaconda"
+clean_traces
 
 # ---------------------------------------------------------------
-step "6. /var/log archives, truncation, and login databases (wtmpdb/lastlog2)"
-# /var/log/audit is commonly a separate CIS partition, so both are handled with -xdev.
-for log_root in "/var/log" "/var/log/audit"; do
-    find_in "${ROOT_PREFIX}${log_root}" -xdev -type f \( "${LOG_ARCHIVE_PRED[@]}" \) -delete
-done
-
-purge "anaconda installation log absent" "/var/log/anaconda"
-
-for log_root in "/var/log" "/var/log/audit"; do
-    find_in "${ROOT_PREFIX}${log_root}" -xdev -type f ! -name "*.db" ! -name "*.db-wal" ! -name "*.db-shm" \
-        -exec truncate -s 0 -- {} +
-done
-
+step "6. rsyslog cursor and login databases (wtmpdb/lastlog2)"
+purge "rsyslog imjournal state absent" "/var/lib/rsyslog/imjournal.state"
 purge "wtmpdb and lastlog2 databases absent" \
     "/var/lib/wtmpdb/wtmp.db*" "/var/log/wtmp.db*" "/var/lib/lastlog/lastlog2.db*"
 
 # ---------------------------------------------------------------
-step "7. Temporary files (/tmp and /var/tmp)"
-purge "temporary oscap files absent" "/tmp/oscap.*" "/var/tmp/oscap.*"
-for d in "/tmp" "/var/tmp"; do
-    find_in "${ROOT_PREFIX}${d}" -xdev -mindepth 1 -maxdepth 1 "${TMP_KEEP_PRED[@]}" \
-        -exec rm -rf --one-file-system -- {} +
-done
+step "7. Mail queues, crash reports, one-context temporary files"
+# Without a running postfix every cron message stays in the queue, with command output of this VM
+purge "mail queues and root mailbox absent" "${POSTFIX_QUEUES[@]/%//*}" "/var/spool/mail/root"
+purge "core dumps and crash reports absent" "/var/lib/systemd/coredump/*" "/var/crash/*"
+purge "one-context temporary files absent" "/var/lib/one-context/tmp/*"
 
 # ---------------------------------------------------------------
 step "8. Installation and session artifacts"
-purge "installation artifacts absent" "/root/anaconda-ks.cfg" "/root/one-context-*.rpm" \
-    "/root/.viminfo" "/root/.lesshst" "/root/.wget-hsts"
+purge "installation artifacts and root caches absent" "/root/anaconda-ks.cfg" "/root/one-context-*.rpm" \
+    "/root/one-golden-*.tar.gz" "/root/.cache"
 purge "root SSH client keys and known_hosts absent" "/root/.ssh/id_*" "/root/.ssh/known_hosts" "/root/.ssh/known_hosts.old"
 if [ "$REMOVE_CIS_AUDIT" -eq 1 ]; then
     purge "/root/cis-audit is absent" "/root/cis-audit"
 fi
-for d in "/root" "/home"; do
-    find_in "${ROOT_PREFIX}${d}" -xdev -maxdepth 2 -type f \( "${HISTORY_PRED[@]}" \) -delete
-done
 
 # ---------------------------------------------------------------
 step "9. Account backups and dnf history (rpmdb is kept)"
@@ -1190,13 +1457,16 @@ purge "account backups (shadow-, passwd-, group-, gshadow-, subuid-, subgid-) ab
 if [ -f "${ROOT_PREFIX}/etc/security/opasswd" ] && [ ! -L "${ROOT_PREFIX}/etc/security/opasswd" ]; then
     truncate_file_safe "${ROOT_PREFIX}/etc/security/opasswd"
 fi
+if [ "$LOCK_ROOT_PASSWORD" -eq 1 ]; then
+    act_cmd usermod -L root   # before the backups are removed: usermod writes /etc/shadow-
+fi
 purge "dnf4/dnf5 history databases absent" \
     "/var/lib/dnf/history.sqlite*" \
     "/usr/lib/sysimage/libdnf5/transaction_history.sqlite*" \
     "/var/lib/libdnf5/transaction_history.sqlite*"
 
 # ---------------------------------------------------------------
-step "10. Network, entropy, AIDE, machine ID, and root history"
+step "10. Network, hostname, entropy, AIDE, machine ID"
 purge "random-seed and systemd credential.secret absent" \
     "/var/lib/systemd/random-seed" "/var/lib/systemd/credential.secret"
 purge "NetworkManager state absent (seen-bssids, timestamps, secret_key, leases)" \
@@ -1204,6 +1474,17 @@ purge "NetworkManager state absent (seen-bssids, timestamps, secret_key, leases)
     "/var/lib/NetworkManager/secret_key" "/var/lib/NetworkManager/*.lease"
 if [ "$CLEAN_NM_PROFILE" -eq 1 ]; then
     purge "NetworkManager *.nmconnection profiles absent" "/etc/NetworkManager/system-connections/*.nmconnection"
+fi
+# Name servers and host names of this VM. one-context edits these files instead of replacing them,
+# so old entries would stay on every clone.
+if [ -f "${ROOT_PREFIX}/etc/resolv.conf" ] && [ ! -L "${ROOT_PREFIX}/etc/resolv.conf" ]; then
+    truncate_file_safe "${ROOT_PREFIX}/etc/resolv.conf"
+fi
+if [ "$RESET_HOSTNAME" -eq 1 ]; then
+    purge "static hostname absent" "/etc/hostname"
+    if grep -q '# one-contextd$' "${ROOT_PREFIX}/etc/hosts" 2>/dev/null; then
+        act_cmd sed -i '/# one-contextd$/d' "${ROOT_PREFIX}/etc/hosts"
+    fi
 fi
 if [ "$CLEAN_AIDE_DB" -eq 1 ]; then
     purge "AIDE database absent" "/var/lib/aide/aide.db.gz" "/var/lib/aide/aide.db.new.gz"
@@ -1220,72 +1501,9 @@ else
     act_cmd install -m 0444 /dev/null "${ROOT_PREFIX}/etc/machine-id"
 fi
 
-# Last: empty root .bash_history with CIS-compliant 0600 mode
-if [ -L "${ROOT_PREFIX}/root/.bash_history" ]; then
-    fail "refusing to overwrite symlink ${ROOT_PREFIX}/root/.bash_history"
-else
-    act_cmd install -m 0600 /dev/null "${ROOT_PREFIX}/root/.bash_history"
-    if [ "$APPLY" -eq 1 ] && [ -z "$ROOT_PREFIX" ] && command -v restorecon >/dev/null 2>&1; then
-        restorecon -- "${ROOT_PREFIX}/root/.bash_history" >/dev/null 2>&1 || true
-    fi
-fi
-echo "  Note: run 'unset HISTFILE' in your interactive root session before running --apply."
-
 # ---------------------------------------------------------------
 step "11. Verification: every item is checked after cleanup"
-verify_root_hist() {
-    file_exists_and_empty "${ROOT_PREFIX}/root/.bash_history" && \
-    [ "$(stat -c '%a' "${ROOT_PREFIX}/root/.bash_history" 2>/dev/null)" = "600" ]
-}
-verify_audit_log() {
-    if [ "$AUDIT_IMMUTABLE" -eq 1 ]; then
-        if ! all_empty_or_absent "${ROOT_PREFIX}/var/log/audit/audit.log"; then
-            log_warn "audit.log received new records because auditd is immutable (enabled=2, CIS L2); clean offline if zero bytes are required"
-        fi
-        return 0
-    fi
-    all_empty_or_absent "${ROOT_PREFIX}/var/log/audit/audit.log"
-}
-verify_ssh_host_kept() {
-    # Only when REMOVE_SSH_HOST_KEYS=0: at least one host private key must remain
-    compgen -G "${ROOT_PREFIX}/etc/ssh/ssh_host_*_key" >/dev/null
-}
-verify_log_archives() {
-    local lr
-    for lr in "/var/log" "/var/log/audit"; do
-        no_matching_files "${ROOT_PREFIX}${lr}" -xdev -type f \( "${LOG_ARCHIVE_PRED[@]}" \) || return 1
-    done
-    return 0
-}
-verify_no_histories() {
-    local d
-    for d in "/root" "/home"; do
-        no_matching_files "${ROOT_PREFIX}${d}" -xdev -maxdepth 2 -type f \( "${HISTORY_PRED[@]}" \) ! -empty || return 1
-    done
-    return 0
-}
-
-verify_fn "root shell history is empty (mode 0600)" verify_root_hist
-verify_fn "machine-id is empty" file_exists_and_empty "${ROOT_PREFIX}/etc/machine-id"
-verify_fn "journal directories are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/journal" "${ROOT_PREFIX}/run/log/journal"
-verify_fn "wtmp, btmp, lastlog are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/wtmp" "${ROOT_PREFIX}/var/log/btmp" "${ROOT_PREFIX}/var/log/lastlog"
-verify_fn "messages, secure are empty" all_empty_or_absent "${ROOT_PREFIX}/var/log/messages" "${ROOT_PREFIX}/var/log/secure"
-verify_fn "audit.log is empty (or immutable warning)" verify_audit_log
-verify_fn "opasswd is empty" all_empty_or_absent "${ROOT_PREFIX}/etc/security/opasswd"
-verify_fn "rotated and dated log archives are absent" verify_log_archives
-verify_fn "no non-empty shell or tool history in /root or /home" verify_no_histories
-if [ "$REMOVE_SSH_HOST_KEYS" -eq 0 ]; then
-    verify_fn "SSH host keys are present (kept)" verify_ssh_host_kept
-fi
-for ((i = 0; i < ${#PURGE_DESC[@]}; i++)); do
-    verify_fn "${PURGE_DESC[i]}" purge_verify "$i"
-done
-if [ "$REMOVE_LOCAL_USERS" -eq 1 ]; then
-    verify_fn "no regular local users remain; preserved accounts unchanged" verify_users_removed
-    verify_fn "no individual sudo rules of removed users remain" verify_sudoers_absent
-fi
-verify_fn "sudoers syntax is valid (visudo -c)" sudoers_valid
-verify_fn "SSH policy: no root login, no passwords, keys only" sshd_policy_ok
+verify_all
 
 # ---------------------------------------------------------------
 # Step 12: Remove /root/.ssh/authorized_keys ONLY AFTER everything else succeeded
@@ -1300,21 +1518,22 @@ if [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 1 ]; then
 fi
 
 # ---------------------------------------------------------------
-# Step 13: Self-removal (the whole /root/run directory if the script is inside it, else only this file)
+# Step 13: Self-removal (the whole /root/run or /root/one-golden* directory if the script is inside it,
+# else this file and the directory one-context next to it)
 if [ "$REMOVE_SELF" -eq 1 ]; then
     step "13. Self-removal"
-    RUN_DIR="${ROOT_PREFIX}/root/run"
-    if [ "$SCRIPT_DIR" = "$RUN_DIR" ]; then
-        self_target="$RUN_DIR"
-        self_opts=( -rf --one-file-system )
-    else
-        self_target="$SCRIPT_PATH"
-        self_opts=( -f )
+    self_targets=( "$SCRIPT_PATH" )
+    if [[ "$SCRIPT_DIR" == "${ROOT_PREFIX}/root/run" || "$SCRIPT_DIR" == "${ROOT_PREFIX}/root/one-golden"* ]]; then
+        self_targets=( "$SCRIPT_DIR" )
+    elif [ "$PATCH_DIR" = "$SCRIPT_DIR/one-context" ]; then
+        self_targets+=( "$PATCH_DIR" )
     fi
     if has_errors; then
         log_warn "Errors or verification FAILs: script NOT removed, fix and run again"
+    elif [ "$POWEROFF" -eq 0 ]; then
+        log_info "Script kept: the image is finished only by a run without --no-poweroff"
     else
-        act_cmd rm "${self_opts[@]}" -- "$self_target"
+        act_cmd rm -rf --one-file-system -- "${self_targets[@]}"
     fi
 fi
 
@@ -1324,7 +1543,7 @@ if [ "$REMOVE_SSH_HOST_KEYS" -eq 0 ]; then
     echo "  - /etc/ssh/ssh_host_* (SSH host keys; set REMOVE_SSH_HOST_KEYS=1 if clones must regenerate)"
 fi
 echo "  - sshd policy: ${SSHD_POLICY[*]} "
-echo "  - one-context and the CONTEXT ISO, hostname, rpmdb"
+echo "  - one-context with the one-golden extension, the CONTEXT ISO, rpmdb"
 echo "  - root and all system/service accounts"
 echo
 
@@ -1334,20 +1553,21 @@ if has_errors; then
 fi
 if [ "$APPLY" -eq 0 ]; then
     log_info "This was a dry-run, nothing was changed. To clean up: bash /root/run/prepare-golden-image.sh --apply"
-    [ "$POWEROFF" -eq 1 ] && echo "  [dry-run] a successful --apply would run: poweroff (use --no-poweroff to skip)"
+    [ "$POWEROFF" -eq 1 ] && echo "  [dry-run] a successful --apply would close all sessions, clean once more and power off (use --no-poweroff to skip)"
     exit 0
 fi
 log_info "Done, no errors and all checks passed."
 
-# ---------------------------------------------------------------
-# Step 14: Power off (only after a clean, verified --apply run)
-if [ "$POWEROFF" -eq 1 ]; then
-    step "14. Power off"
-    if ! act_cmd poweroff; then
-        echo "If power off failed: cleanup and self-removal are already done; power off the VM manually. Do not boot it again."
-        exit 1
-    fi
-else
-    log_info "Power off skipped (--no-poweroff). Power off the VM manually before imaging."
+if [ "$POWEROFF" -eq 0 ]; then
+    log_warn "The VM stays on (--no-poweroff), so this is NOT a finished image: open shells write their history when they end, and services and the shutdown write logs. To finish, run again without --no-poweroff."
+    exit 0
 fi
+
+# ---------------------------------------------------------------
+# Step 14: hand over to the final stage (only after a clean, verified --apply run)
+step "14. Final stage: all terminals are closed now, then a last cleanup and power off"
+echo "This session ends without a message. If the VM is still on after two minutes, the final stage"
+echo "failed: the reason is in $FINAL_LOG (console), and the VM must not be used as an image."
+start_final_stage || exit 1
+trap - EXIT
 exit 0

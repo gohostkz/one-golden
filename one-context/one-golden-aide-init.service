@@ -1,0 +1,16 @@
+# Installed by one-golden. The image has no AIDE database, so every new VM creates its own.
+[Unit]
+Description=Create the first AIDE database of this VM
+# one-context.service itself starts after multi-user.target, so it must be the one that pulls this unit in
+After=one-context.service
+ConditionPathExists=/usr/sbin/aide
+ConditionPathExists=!/var/lib/aide/aide.db.gz
+
+[Service]
+Type=exec
+Nice=19
+IOSchedulingClass=idle
+ExecStart=/bin/sh -c '/usr/sbin/aide --init && mv -f /var/lib/aide/aide.db.new.gz /var/lib/aide/aide.db.gz'
+
+[Install]
+WantedBy=one-context.service

@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# one-golden 1.7.0: sudo and SSH access of the OpenNebula context user.
+#
+# An addition to one-context, not a change of its files, so package updates keep it. Runs after
+# loc-20 (user, password, stock NOPASSWD rule) and loc-22 (SSH keys) at every boot and at every
+# change of the context, and always produces the same result for the same context:
+#   /etc/sudoers.d/one-context                      rewritten or removed
+#   group sshusers                                  the context user (and root, if permitted)
+#   /etc/ssh/sshd_config.d/00-00-one-golden.conf    SSH policy, written only if it differs
+#
+# Context variables (extensions of this project are marked with *):
+#   USERNAME_SUDO=YES|NO           sudo for USERNAME, default YES (GRANT_SUDO is the old name)
+# * USERNAME_SUDO_NOPASSWD=NO|YES  sudo without a password, default NO
+# * SSH_PERMIT_ROOT=NO|YES         root login by key (SSH_PUBLIC_KEY), default NO
+#
+# "loc-23-one-golden-access policy" prints the default SSH policy and changes nothing.
+
+ROOT_PREFIX=""   # overridden ONLY in the tests
+GROUP="sshusers"
+SUDOERS="${ROOT_PREFIX}/etc/sudoers.d/one-context"
+DROPIN="${ROOT_PREFIX}/etc/ssh/sshd_config.d/00-00-one-golden.conf"
+ROOT_KEYS="${ROOT_PREFIX}/root/.ssh/authorized_keys"
+KEYS_BEGIN="# --- BEGIN one-golden SSH_PERMIT_ROOT keys ---"
+KEYS_END="# --- END one-golden SSH_PERMIT_ROOT keys ---"
+
+ssh_policy() {  # $1 = value of PermitRootLogin
+    cat <<POLICY
+# Written by one-golden
+# Rewritten from the OpenNebula context at every boot: do not edit, use SSH_PERMIT_ROOT.
+PermitRootLogin $1
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+AllowGroups $GROUP
+POLICY
+}
+
+case "${1:-}" in
+    policy) ssh_policy no; exit 0 ;;
+    local) ;;
+    *) exit 0 ;;
+esac
+
+umask 077
+RC=0
+log() { echo "one-golden: $*"; }
+err() { echo "one-golden: ERROR: $*" >&2; RC=1; }
+
+# Set variable $1 to YES or NO: value $2, default $3. Anything else counts as NO (least access).
+yes_no() {
+    local value="${2:-$3}"
+    value="${value^^}"
+    if [ "$value" != YES ] && [ "$value" != NO ]; then
+        err "$1 must be YES or NO, using NO"
+        value=NO
+    fi
+    printf -v "$1" '%s' "$value"
+}
+
+# Replace file $1 with stdin, mode $2, atomically. The temporary name has a dot: sudo and sshd ignore it.
+write_file() {
+    local tmp
+    tmp="$(mktemp "${1%/*}/.one-golden.XXXXXX")" || return 1
+    if cat > "$tmp" && chmod "$2" "$tmp" && mv -f -- "$tmp" "$1"; then
+        restorecon -- "$1" >/dev/null 2>&1 || true
+        return 0
+    fi
+    rm -f -- "$tmp"
+    return 1
+}
+
+in_group() { id -nG -- "$1" 2>/dev/null | tr ' ' '\n' | grep -qxF -- "$GROUP"; }
+
+context_user_ok() {
+    [[ "$USERNAME" =~ ^[a-z_][a-z0-9_.-]*$ ]] && [ "${#USERNAME}" -le 32 ] && getent passwd "$USERNAME" >/dev/null
+}
+
+set_sudo() {
+    local rule="ALL" hash
+    if [ "$USERNAME" = root ] || [ "$SUDO" = NO ]; then
+        rm -f -- "$SUDOERS"
+        return
+    fi
+    [ "$SUDO_NOPASSWD" = NO ] || rule="NOPASSWD:ALL"
+    if ! write_file "$SUDOERS" 0440 <<< "$USERNAME ALL=(ALL) $rule" || ! visudo -c -f "$SUDOERS" >/dev/null 2>&1; then
+        rm -f -- "$SUDOERS"
+        err "cannot write a valid $SUDOERS, '$USERNAME' has no sudo rule"
+        return
+    fi
+    log "sudo for '$USERNAME': $rule"
+    if [ "$SUDO_NOPASSWD" = NO ]; then
+        hash="$(getent shadow "$USERNAME" | cut -d: -f2)"
+        [[ "$hash" == \$* ]] || err "'$USERNAME' has no password, so sudo will refuse; set PASSWORD (or CRYPTED_PASSWORD) or USERNAME_SUDO_NOPASSWD=YES in the context"
+    fi
+}
+
+set_group() {
+    if ! getent group "$GROUP" >/dev/null && ! groupadd -r "$GROUP"; then
+        err "cannot create group $GROUP"
+        return 1
+    fi
+    if [ "$USERNAME" != root ] && ! in_group "$USERNAME" && ! usermod -aG "$GROUP" "$USERNAME"; then
+        err "cannot add '$USERNAME' to $GROUP"
+        return 1
+    fi
+    if [ "$PERMIT_ROOT" = YES ]; then
+        in_group root || usermod -aG "$GROUP" root || err "cannot add root to $GROUP"
+    elif in_group root; then
+        gpasswd -d root "$GROUP" >/dev/null || err "cannot remove root from $GROUP"
+    fi
+}
+
+# Keys of the context for root live in a marked block; other keys in the file are never touched.
+# With USERNAME=root the stock loc-22 script has already installed them.
+set_root_keys() {
+    local keys="" rest=""
+    if [ "$PERMIT_ROOT" = YES ] && [ "$USERNAME" != root ]; then
+        keys="$(printf '%s\n%s\n' "${SSH_PUBLIC_KEY:-}" "${EC2_PUBLIC_KEY:-}" | tr -d '\r' | awk 'NF && !seen[$0]++')"
+    fi
+    if [ -f "$ROOT_KEYS" ]; then
+        rest="$(awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$ROOT_KEYS")"
+    fi
+    if [ -z "$keys" ] && ! grep -qxF -- "$KEYS_BEGIN" "$ROOT_KEYS" 2>/dev/null; then
+        return
+    fi
+    [ -d "${ROOT_KEYS%/*}" ] || mkdir -m 0700 "${ROOT_KEYS%/*}"
+    {
+        [ -z "$rest" ] || printf '%s\n' "$rest"
+        [ -z "$keys" ] || printf '%s\n' "$KEYS_BEGIN" "$keys" "$KEYS_END"
+    } | write_file "$ROOT_KEYS" 0600 || err "cannot write $ROOT_KEYS"
+}
+
+set_ssh_policy() {
+    local root_login=no old="" had_old=0 out
+    [ "$PERMIT_ROOT" = NO ] || root_login="prohibit-password"
+    if [ -f "$DROPIN" ]; then
+        had_old=1
+        old="$(cat "$DROPIN")"
+    fi
+    [ "$old" != "$(ssh_policy "$root_login")" ] || return 0
+    if ! ssh_policy "$root_login" | write_file "$DROPIN" 0600; then
+        err "cannot write $DROPIN"
+        return
+    fi
+    # sshd -G checks the syntax without host keys: on the first boot they do not exist yet
+    if ! out="$(sshd -G 2>&1 >/dev/null)"; then
+        if [ "$had_old" -eq 1 ]; then write_file "$DROPIN" 0600 <<< "$old"; else rm -f -- "$DROPIN"; fi
+        err "sshd rejects the configuration, the previous $DROPIN is restored: $out"
+        return
+    fi
+    log "SSH policy written, PermitRootLogin $root_login"
+    if systemctl is-active --quiet sshd.service; then
+        systemctl reload sshd.service || err "cannot reload sshd"
+    fi
+}
+
+# What sshd really applies to user $1. "sshd -T -C" also evaluates Match blocks but needs host keys.
+check_effective() {
+    local conf want root_login="without-password"
+    if compgen -G "${ROOT_PREFIX}/etc/ssh/ssh_host_*_key" >/dev/null; then
+        conf="$(sshd -T -C "user=$1,host=localhost,addr=127.0.0.1" 2>/dev/null)"
+    else
+        conf="$(sshd -G 2>/dev/null)"
+    fi
+    [ "$PERMIT_ROOT" = YES ] || root_login="no"
+    for want in "permitrootlogin $root_login" "passwordauthentication no" "kbdinteractiveauthentication no" \
+        "pubkeyauthentication yes" "authenticationmethods publickey" "allowgroups $GROUP"; do
+        grep -qixF -- "$want" <<< "$conf" || err "effective SSH setting for '$1' is not '$want'"
+    done
+    conf="$(grep -E '^(allow|deny)(users|groups) ' <<< "$conf" | grep -vxF "allowgroups $GROUP" | tr '\n' ';')"
+    [ -z "$conf" ] || err "other SSH access limits are in effect: $conf"
+}
+
+USERNAME="${USERNAME:-root}"
+yes_no SUDO "${USERNAME_SUDO:-${GRANT_SUDO:-}}" YES
+yes_no SUDO_NOPASSWD "${USERNAME_SUDO_NOPASSWD:-}" NO
+yes_no PERMIT_ROOT "${SSH_PERMIT_ROOT:-}" NO
+
+if ! context_user_ok; then
+    # Never write an unchecked name into sudoers; the SSH configuration stays as it is
+    rm -f -- "$SUDOERS"
+    err "USERNAME is not a valid local user name, sudo rule removed"
+    exit 1
+fi
+set_sudo
+if set_group; then
+    set_root_keys
+    set_ssh_policy
+    check_effective "$USERNAME"
+fi
+if [ "$USERNAME" = root ] && [ "$PERMIT_ROOT" = NO ]; then
+    err "the context names no USERNAME and SSH_PERMIT_ROOT is not YES: nobody can log in over SSH"
+fi
+exit "$RC"
