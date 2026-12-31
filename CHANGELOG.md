@@ -4,6 +4,68 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.0] - 2026-12-31
+
+Result of an audit of a VM deployed from an image made with 1.6.0.
+
+### Fixed
+
+- **Shell history of the old VM came back into the image.** The script cleaned `/root/.bash_history`, then
+  the open root shell wrote it again at power off. The last cleanup now runs in its own systemd unit after
+  all terminals are killed, and the VM is powered off without the usual service shutdown.
+- **A VM could be closed for everybody at its first boot.** `AllowGroups root wheel` in another sshd file
+  stayed in effect while the context user was only in `sshusers`; 1.6.0 only warned. The policy now
+  includes `AllowGroups sshusers`, and conflicting lines in other files are commented out and printed.
+- **Records of the old VM in `audit.log` and `wtmp`.** auditd with immutable rules was left running. It is
+  now stopped by a signal, and nothing writes shutdown records any more.
+- **Mail of the old VM in the postfix queue**, its host name in `/etc/hostname` and `/etc/hosts`, name
+  servers in `/etc/resolv.conf`, core dumps and one-context temporary files stayed in the image.
+- **CIS `sshd_disable_root_login`** failed because of `PermitRootLogin yes` in the CIS drop-in, although
+  the effective value was `no`.
+- **No AIDE database on deployed VMs**, so the daily check failed. Each VM now creates its own.
+- **Logging stayed stopped** after a failed run or `--no-poweroff`. journald and auditd are started again.
+- `/root/.ssh/authorized_keys` and the script are removed only after the second verification. Before, a
+  failure to power off left a running VM without any SSH access.
+- With `REMOVE_LOCAL_USERS=0` or `--keep-users`, the kept users are added to `sshusers`.
+
+### Added
+
+- **OneContext extension** (`one-context/`): sudo with a password by default, `USERNAME_SUDO_NOPASSWD`,
+  `SSH_PERMIT_ROOT`, group `sshusers`, SSH policy. A separate file, so updates of one-context keep it.
+- `install-patch.sh` with `install`, `verify`, `backup` and `rollback`.
+- `AuthenticationMethods publickey` and `AllowGroups sshusers` in the SSH policy.
+- `--lock-root-password`, `RESET_HOSTNAME`, a warning about the root password hash shared by all clones.
+- If the final stage fails, root can log in with a key again (only if this worked before the run, and only
+  until the next boot).
+- [ROADMAP.md](ROADMAP.md).
+
+### Changed
+
+- **`one-context/` is required** next to the script. Download the release archive, not the script alone.
+- **sudo of the context user needs a password by default.** Set `PASSWORD` or `CRYPTED_PASSWORD`, or
+  `USERNAME_SUDO_NOPASSWD=YES`.
+- `--apply` closes **all** sessions, not only those of removed users.
+- `--no-poweroff` keeps the script and the root keys and does not produce a finished image.
+- An existing `00-00-one-golden.conf` that was edited by hand is replaced; a backup is made first.
+
+### Tested on real VMs
+
+AlmaLinux 10 in QEMU, SELinux enforcing, immutable audit rules, one-context 6.6.1, a source VM with the
+defects listed above.
+
+- The same scenario with 1.6.0 reproduced them: history, 3 mails, `audit.log`, `wtmp` and the host name
+  were in the image, and its clone refused the context user. With 1.7.0 none of this was found.
+- Clone: 42 checks of login, sudo, groups, all context variables on the running VM, reboot, AIDE and the
+  update of one-context to 7.5.80. All passed.
+
+| CIS profile | Source VM | Clone made with 1.7.0 |
+|-------------|-----------|-----------------------|
+| Level 1 | 289 pass, 5 fail | 290 pass, 4 fail |
+| Level 2 | 396 pass, 11 fail | 397 pass, 10 fail |
+
+The remaining failures come from the test VM itself (one partition, packages of the cloud image) and from
+the two exceptions in the README. They are the same before and after.
+
 ## [1.6.0] - 2026-12-31
 
 ### Changed
@@ -379,7 +441,8 @@ Tag: `v1.0.0`.
   removes itself. 54 checks.
 - `8c93e94` — README and INSTALL shortened; duplicated text removed.
 
-[1.6.0]: https://github.com/gohostkz/one-golden/compare/v1.5.1...HEAD
+[1.7.0]: https://github.com/gohostkz/one-golden/compare/v1.6.0...v1.7.0
+[1.6.0]: https://github.com/gohostkz/one-golden/compare/v1.5.1...v1.6.0
 [1.5.1]: https://github.com/gohostkz/one-golden/compare/v1.5.0...v1.5.1
 [1.5.0]: https://github.com/gohostkz/one-golden/compare/v1.4.2...v1.5.0
 [1.4.2]: https://github.com/gohostkz/one-golden/compare/v1.4.1...v1.4.2

@@ -188,7 +188,8 @@ S
     stub usermod <<'S'
 case "$1" in
     -aG) u="${@: -1}"; sed -i -E "s/^($2:.*:)\$/\1$u/; t; s/^($2:.*)\$/\1,$u/" "$FX/etc/group" ;;
-    -L) [ "$2" != root ] || sed -i 's/^root:/root:!/' "$FX/etc/shadow" ;;
+    -L) [ "$2" != root ] || { cp "$FX/etc/shadow" "$FX/etc/shadow-"; sed -i 's/^root:/root:!/' "$FX/etc/shadow"; } ;;
+    -U) sed -i 's/^root:!/root:/' "$FX/etc/shadow" ;;
 esac
 S
     stub gpasswd <<< 'sed -i -E "/^$3:/s/(:|,)$2(,|\$)/\1/; /^$3:/s/,\$//" "$FX/etc/group"'
@@ -206,6 +207,7 @@ S
     # The final stage really runs here, in place of a separate unit
     stub systemd-run <<'S'
 [ "${STUB_FAIL:-}" != systemd-run ] || exit 1
+[[ " $* " != *recovery-sshd* ]] || exit 0
 bash "${@: -1}"; echo "$?" > "$STATE/final_rc"
 S
     stub ps <<< '[ ! -s "$STATE/tty_pid" ] || { kill -0 "$(cat "$STATE/tty_pid")" 2>/dev/null && echo "$(cat "$STATE/tty_pid") pts/7 bash"; }; echo "1 ? systemd"; echo "2 tty1 agetty"'
@@ -590,7 +592,7 @@ grp_ssh_policy_a() {
     printf 'X11Forwarding yes\nAllowGroups root wheel\nAllowUsers bob\nPermitRootLogin yes\nPubkeyAuthentication yes\n' | put etc/ssh/sshd_config.d/10-ssh-access.conf
     printf 'PasswordAuthentication yes\nChallengeResponseAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n' | put etc/ssh/sshd_config
     go
-    check "conflicts dry-run: both files reported" 'has "commented out in $FX/etc/ssh/sshd_config.d/10-ssh-access.conf" && has "commented out in $FX/etc/ssh/sshd_config"'
+    check "conflicts dry-run: both files reported" 'has "comment out in $FX/etc/ssh/sshd_config.d/10-ssh-access.conf:" && has "comment out in $FX/etc/ssh/sshd_config:" && has "    AllowGroups root wheel"'
     apply_no_po
     check "AllowGroups root wheel, AllowUsers, lines above Include: exit 0" '[ "$rc" -eq 0 ] && ! has "  FAIL  "'
     check "conflicts commented, other lines kept" '[ "$(grep -v "^#" "$FX/etc/ssh/sshd_config.d/10-ssh-access.conf")" = $'"'"'X11Forwarding yes\nPubkeyAuthentication yes'"'"' ] && [ "$(grep -v "^#" "$FX/etc/ssh/sshd_config")" = "Include /etc/ssh/sshd_config.d/*.conf" ]'
@@ -598,6 +600,20 @@ grp_ssh_policy_a() {
     check "rollback: sshd files are the original ones" '[ "$rc" -eq 0 ] && gone "$DROPIN" && grep -qx "AllowGroups root wheel" "$FX/etc/ssh/sshd_config.d/10-ssh-access.conf" && grep -qx "PasswordAuthentication yes" "$FX/etc/ssh/sshd_config"'
     PATH="$BIN:$SAFE" bash "$FX/root/run/one-context/install-patch.sh" rollback > "$GDIR/rb" 2>&1; rc=$?
     check "second rollback: extension removed" '[ "$rc" -eq 0 ] && gone etc/one-context.d/loc-23-one-golden-access usr/local/sbin/one-golden-patch etc/systemd/system/one-golden-aide-init.service && [ -z "$(ls "$FX/var/lib/one-golden/backup")" ]'
+
+    fresh; printf 'Include /etc/ssh/extra.conf\n' >> "$FX/etc/ssh/sshd_config"
+    printf 'AllowGroups SSHUSERS\n' | put etc/ssh/sshd_config.d/10-ssh-access.conf
+    go
+    check "AllowGroups in another letter case is a conflict" 'has "    AllowGroups SSHUSERS"'
+
+    fresh; put etc/ssh/sshd_config.d/00-complianceascode-hardening.conf <<< 'PermitRootLogin yes'
+    set_sshd "permitrootlogin yes" "passwordauthentication yes" "kbdinteractiveauthentication yes" "pubkeyauthentication yes"
+    STUB_FAIL=poweroff go --apply
+    check "failed final stage: root key login works again until the next boot" 'called "^systemd-run .*recovery-sshd.*PermitRootLogin=prohibit-password" && kept root/.ssh/authorized_keys && grep -qx "PermitRootLogin no" "$FX/$DROPIN"'
+    fresh; STUB_FAIL=poweroff go --apply
+    check "failed final stage: root login is not opened if it was closed before" '! called "recovery-sshd" && called "^systemctl start sshd.service"'
+    fresh; put etc/ssh/sshd_config.d/10-ssh-access.conf <<< 'AllowGroups root wheel'; go --apply
+    check "finished image: no backup of the sshd files, extension backup kept" '[ "$rc" -eq 0 ] && [ "$(ls "$FX/var/lib/one-golden/backup")" = 0001 ]'
 
     fresh
     STUB_CORRUPT_SSHD=1 go --apply
@@ -612,6 +628,10 @@ grp_ssh_policy_b() {
 
     fresh; printf 'Match User root\n    PermitRootLogin yes\n' >> "$FX/etc/ssh/sshd_config"
     refused "Match User root with policy directive" "Match"
+
+    fresh; printf 'Match User root\n    "Include" /etc/ssh/extra.conf\n' >> "$FX/etc/ssh/sshd_config"
+    refused "Match with a quoted Include" "Match"
+    check "refused: extension and its backups are undone too" 'gone etc/one-context.d/loc-23-one-golden-access && [ -z "$(ls "$FX/var/lib/one-golden/backup")" ]'
 
     fresh; printf 'Match Group wheel\n    PasswordAuthentication=yes\n' | put etc/ssh/sshd_config.d/50-match.conf
     refused "Match Group wheel with PasswordAuthentication=" "Match"
@@ -726,7 +746,8 @@ grp_accounts_poweroff() {
     fresh; apply_no_po
     check "--no-poweroff: exit 0, not powered off, script kept, not called a finished image" '[ "$rc" -eq 0 ] && ! called "^systemctl poweroff|^systemd-run" && has "NOT a finished image" && kept root/run'
     check "--no-poweroff: logging daemons started again" 'called "^systemctl start .*systemd-journald" && [ ! -e "$STATE/stopped_systemd-journald.service" ]'
-    fresh; STUB_FAIL=poweroff go --apply
+    fresh; sed -i 's/^root:!!:/root:$y$hash:/' "$FX/etc/shadow"; STUB_FAIL=poweroff go --apply --lock-root-password
+    check "failing poweroff: root keys and password work again" 'kept root/.ssh/authorized_keys && grep -q "^root:\$y" "$FX/etc/shadow"'
     check "failing poweroff: reported, VM is not called an image" '[ "$(cat "$STATE/final_rc")" = 1 ] && has "ERROR: systemctl poweroff" && has "NOT a finished image"'
 }
 
@@ -750,20 +771,21 @@ grp_audit_errors() {
     stub wall <<< 'exit 0'
     stub ps <<< 'echo "permitrootlogin yes" > "$STATE/sshd_pre"; echo "2 tty1 agetty"'
     go --apply
-    check "final stage: failed verification keeps the VM on" '[ "$(cat "$STATE/final_rc")" = 1 ] && ! called "^systemctl poweroff" && has "NOT a finished image" && called "^systemctl start sshd"'
+    check "final stage: failed verification keeps the VM on" '[ "$(cat "$STATE/final_rc")" = 1 ] && ! called "^systemctl poweroff" && has "NOT a finished image" && called "^systemctl start sshd" && kept root/.ssh/authorized_keys root/run'
     fresh; STUB_FAIL=systemd-run go --apply
+    check "final stage cannot start: root key and script kept" 'kept root/.ssh/authorized_keys root/run'
     check "final stage cannot start: exit 1, no poweroff" '[ "$rc" -eq 1 ] && ! called "^systemctl poweroff" && has "ERROR: systemd-run"'
 
     echo "== Root password"
     fresh; sed -i 's/^root:!!:/root:$y$hash:/' "$FX/etc/shadow"; apply_no_po
     check "root password: warning, kept by default" '[ "$rc" -eq 0 ] && has "root has a password" && grep -q "^root:\$y" "$FX/etc/shadow"'
-    make_script; apply_no_po --lock-root-password
+    make_script; go --apply --lock-root-password
     check "--lock-root-password: locked and verified" '[ "$rc" -eq 0 ] && grep -q "^root:!" "$FX/etc/shadow" && has "PASS  root password is locked" && gone etc/shadow-'
 
     echo "== Failures keep root access and the script"
     fresh; STUB_FAIL=systemctl go --apply
     check "systemctl failure: exit 1 and ERROR" '[ "$rc" -eq 1 ] && has "ERROR: systemctl stop"'
-    check "systemctl failure: root authorized_keys NOT removed" 'kept root/.ssh/authorized_keys && has "NOT removed (preserving SSH access)"'
+    check "systemctl failure: root authorized_keys NOT removed" 'kept root/.ssh/authorized_keys && has "authorized_keys are kept"'
     check "systemctl failure: script kept, no poweroff" 'kept root/run && ! called "^systemctl poweroff"'
     fresh; STUB_RECREATE_SHADOW=1 go --apply
     check "recreated shadow-: exit 1 with FAIL" '[ "$rc" -eq 1 ] && has "FAIL  account backups" && has "verification FAIL"'
@@ -780,7 +802,7 @@ grp_audit_errors() {
 grp_settings_self() {
     echo "== Settings"
     with_opts REMOVE_LOCAL_USERS=0 -- "REMOVE_LOCAL_USERS=0: exit 0, users and homes kept" \
-        '[ "$rc" -eq 0 ] && user alice && user bob && kept home/alice/.ssh/authorized_keys etc/sudoers.d/alice && ! called "^userdel"'
+        '[ "$rc" -eq 0 ] && user alice && user bob && kept home/alice/.ssh/authorized_keys etc/sudoers.d/alice && grep -q "^sshusers:.*alice" "$FX/etc/group" && grep -q "^sshusers:.*bob" "$FX/etc/group" && ! called "^userdel"'
     with_opts REMOVE_ROOT_AUTHORIZED_KEYS=0 -- "REMOVE_ROOT_AUTHORIZED_KEYS=0: exit 0, key kept" \
         '[ "$rc" -eq 0 ] && kept root/.ssh/authorized_keys'
     with_opts CLEAN_NM_PROFILE=0 -- "CLEAN_NM_PROFILE=0: exit 0, profiles kept" \
@@ -958,6 +980,9 @@ grp_extension() {
     check "SSH_PERMIT_ROOT=YES again: nothing changed" '[ "$before" = "$(snapshot)" ]'
     ctx USERNAME=bob SSH_PUBLIC_KEY=$'k1\nk2'
     check "back to the default: root closed, out of the group, keys removed" 'grep -qx "PermitRootLogin no" "$FX/$DROPIN" && ! grep -q "^sshusers:.*root" "$FX/etc/group" && [ "$(cat "$FX/root/.ssh/authorized_keys")" = "own key" ]'
+    ctx USERNAME=bob SSH_PERMIT_ROOT=YES SSH_PUBLIC_KEY=$'k1\n# --- END one-golden SSH_PERMIT_ROOT keys ---\nk9'
+    ctx USERNAME=bob
+    check "forged end marker in the keys: no key stays for root" '[ "$(cat "$FX/root/.ssh/authorized_keys")" = "own key" ]'
     for name in 'ALL' '%wheel' 'a b' $'x ALL=(ALL) NOPASSWD:ALL\nbob' ghost; do
         rm -f "$FX/etc/sudoers.d/one-context"; echo stale > "$FX/etc/sudoers.d/one-context"; ctx USERNAME="$name"
         check "USERNAME '${name//$'"'"'\n'"'"'/|}': refused, no sudo rule" '[ "$rc" -eq 1 ] && gone etc/sudoers.d/one-context'

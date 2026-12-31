@@ -1,93 +1,116 @@
 # one-golden
 
-Version 1.6.0.
+Version 1.7.0.
 
-Cleanup script for turning an AlmaLinux 10 VM into a golden image. It removes
-local users, locks down SSH for clones (access only via OpenNebula Context), removes SSH host keys
-and traces of the machine it ran on, then removes itself.
+Turns an AlmaLinux 10 VM into a golden image for OpenNebula, and controls SSH and sudo access on the
+VMs deployed from it. The cleanup removes local users, SSH host keys and traces of the machine it ran
+on, then removes itself and powers the VM off.
 
-- `prepare-golden-image.sh` — cleanup script. Dry-run by default; `--apply` runs it.
-- `test.sh` — parallel tests on a fake filesystem with stubbed commands. Does not touch the system.
-- [INSTALL.md](INSTALL.md) — staging, run flow (console/root or `systemd-run`), Sunstone steps.
-- [CHANGELOG.md](CHANGELOG.md) — release history.
+- `prepare-golden-image.sh`: the cleanup script. Dry-run by default; `--apply` runs it.
+- `one-context/`: the OneContext extension, installed into the image by the script.
+  - `loc-23-one-golden-access`: sudo, group `sshusers` and SSH policy from the VM context.
+  - `install-patch.sh`: installs, verifies, backs up and rolls back the extension.
+  - `one-golden-aide-init.service`: creates the AIDE database on the first boot of each VM.
+- `test.sh`: parallel tests on a fake filesystem with stubbed commands. Does not touch the system.
+- [INSTALL.md](INSTALL.md): preparing an image, updating a deployed VM, rollback.
+- [CHANGELOG.md](CHANGELOG.md), [ROADMAP.md](ROADMAP.md).
 
-**Warning.** `--apply` deletes accounts, home directories, SSH host keys and logs, and enforces
-no direct root SSH login and no SSH passwords. Read **Access model** and **Known limits** before
-running.
+**Warning.** `--apply` deletes accounts, home directories, SSH host keys and logs, closes every open
+session and powers the VM off. Read **Access model** and **Known limits** before running, and have the
+hypervisor console ready.
 
-## Access model (1.6.0)
+## Access model
 
-In a finished golden image, **there are no regular local users, and root SSH and password logins
-are disabled.** This is intentional. On each new clone, OpenNebula `one-context` creates the admin
-user, installs its SSH key, and grants sudo from the VM context.
+A finished image has **no regular local users, and SSH accepts only keys of members of `sshusers`**.
+On each new VM, `one-context` creates the user from the context, sets the password and the SSH key;
+the extension then sets sudo, the group and the SSH policy.
 
-**Pre-flight checks** run on every `--apply` and dry-run (even with `REMOVE_LOCAL_USERS=0`).
-`--apply` aborts with exit 1 before any change if:
+### Context variables
 
-- `sshd -G -dd` is missing or fails (for example, broken config).
-- `sshd.service` is disabled or masked.
-- `one-context` is not detected (`/etc/one-context.d`, `one-contextd`, or `one-context` units).
+| Variable | Default | Effect | Source |
+|----------|---------|--------|--------|
+| `USERNAME` | `root` | User to create. **Set it**: without it nobody can log in over SSH | one-context |
+| `SSH_PUBLIC_KEY` | none | Keys of `USERNAME`. **Set it** | one-context |
+| `PASSWORD`, `CRYPTED_PASSWORD` | none | Password of `USERNAME`: for sudo and the console, never for SSH | one-context |
+| `USERNAME_SUDO` | `YES` | `NO`: no sudo rule for `USERNAME` | one-context |
+| `GRANT_SUDO` | none | Old name of `USERNAME_SUDO`; `USERNAME_SUDO` wins if both are set | one-context |
+| `USERNAME_SUDO_NOPASSWD` | `NO` | `YES`: sudo without a password (fails CIS `sudo_remove_nopasswd`) | **one-golden** |
+| `SSH_PERMIT_ROOT` | `NO` | `YES`: root may log in with the keys from `SSH_PUBLIC_KEY`, never with a password | **one-golden** |
 
-If `AllowUsers`, `AllowGroups`, `DenyUsers` or `DenyGroups` are configured, the script logs a
-warning with their values (it does not block): make sure the context user is allowed by them.
+- `YES` and `NO` are accepted in any letter case. Any other value of `USERNAME_SUDO`,
+  `USERNAME_SUDO_NOPASSWD` or `SSH_PERMIT_ROOT` is reported and counts as `NO`.
+- With the defaults, sudo needs a password. If the context sets no password, sudo refuses, and the
+  extension reports this in the journal (`journalctl -t one-contextd | grep one-golden`).
+- With `SSH_PERMIT_ROOT=YES` the context keys are kept in a marked block of
+  `/root/.ssh/authorized_keys`. Changing it back to `NO` removes the block, not other keys.
 
-**SSH policy.** The script enforces these four directives via `sshd -G -dd` (which needs no host keys
-and no `ssh-keygen`, so it works under SELinux inside `systemd-run`):
+### SSH policy
 
 ```text
-PermitRootLogin no
+PermitRootLogin no                   # prohibit-password with SSH_PERMIT_ROOT=YES
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PubkeyAuthentication yes
+AuthenticationMethods publickey
+AllowGroups sshusers
 ```
 
-`sshd -G -dd` lists every file `sshd` loads (`debug2: load_server_config: filename`), including
-all `Include` targets and symlinks (not only `sshd_config` and `sshd_config.d`). Because `sshd -G`
-applies `Match all` but does not evaluate `Match` blocks for specific users or groups, the script
-scans every loaded file:
+It is one file, `/etc/ssh/sshd_config.d/00-00-one-golden.conf` (mode 0600), which sorts before
+`00-complianceascode-hardening.conf`. For most settings the first value wins, but `AllowGroups` and
+`AllowUsers` of several files **add up**, so a leftover `AllowGroups root wheel` would stay in effect.
 
-- Inside a `Match` block, repeating an exact policy value (such as `PermitRootLogin no`) is allowed.
-- Any other value for the policy directives or their synonyms (`ChallengeResponseAuthentication`,
-  `SkeyAuthentication`, `DSAAuthentication`), or any `Include` inside a `Match` block, fails the policy.
-- `-o` or `-f` in `sshd.service` (including overrides, read via `systemctl cat sshd.service`) or in
-  `/etc/sysconfig/sshd`, or any `EnvironmentFile` in `sshd.service` other than `/etc/sysconfig/sshd`,
-  fails the policy (options such as `-4` and `--foo` are allowed). An unreadable `sshd.service`
-  unit also fails closed.
+- **In the image**, the script comments out conflicting lines in the other files under `/etc/ssh` that
+  sshd reads, and prints each one. The mark is `# one-golden, replaced by 00-00-one-golden.conf:`.
+- **On a deployed VM**, the extension writes the drop-in at every boot and context change if its text
+  differs, checks it with `sshd -G`, puts the old file back if sshd rejects it, and only then reloads
+  sshd. It checks the result for the context user with `sshd -T -C`, which also evaluates `Match`
+  blocks, and reports differences. Do not edit the drop-in by hand: the next boot rewrites it.
 
-Right after pre-flight (before deleting anything):
+### Why an extension and not a patch of the vendor files
 
-- If the policy is already satisfied, no file is created and existing CIS configs are untouched.
-- If the policy is not in effect and `/etc/ssh/sshd_config.d/00-00-one-golden.conf` exists but was not
-  written by this script (no `# Written by one-golden` line), it exits 1 and leaves the file alone.
-  Its own file, for example edited by hand, is rewritten.
-- Otherwise the script writes `/etc/ssh/sshd_config.d/00-00-one-golden.conf` (owner `root`,
-  mode `0600`, `restorecon`), which sorts before `00-complianceascode-hardening.conf` so first-match
-  wins. It re-runs the `sshd -G -dd` check; if the policy still fails (for example, set above
-  `Include`, inside a `Match` block, or overridden by `sshd.service` / `/etc/sysconfig/sshd`), it
-  deletes the drop-in and exits 1 with nothing else changed.
-- `sshd` is **not** reloaded: active sessions stay open, and the policy applies on the next boot.
+Files in `/etc/one-context.d` are not marked as configuration in the package, so an edited vendor script
+is lost at the next update of `one-context`. `loc-23-one-golden-access` is a separate file that runs
+after the vendor scripts `loc-20` (user, password, `NOPASSWD:ALL`) and `loc-22` (keys) and corrects the
+result. It survives updates; checked on a VM updated from 6.6.1 to 7.5.80. The installer removes
+`/etc/one-context.d/loc-21-set-ssh-group`, a manual predecessor, and keeps it in the backup.
 
-Step 11 re-checks the SSH policy. Step 12 removes `/root/.ssh/authorized_keys` after verification.
+### Checks before any change
 
-**Required OpenNebula Context variables.** Set **both `USERNAME` and `SSH_PUBLIC_KEY`** in the VM
-template:
+`--apply` stops with exit code 1 before any change if `sshd -G -dd` fails, `sshd.service` is disabled or
+masked, `one-context` is not installed, or the directory `one-context/` is not next to the script (and
+the extension is not installed yet). `DenyUsers` and `DenyGroups` only give a warning.
 
-- Without `USERNAME`, `one-context` writes `SSH_PUBLIC_KEY` to `/root/.ssh/authorized_keys`. Since
-  `PermitRootLogin no` is enforced, SSH login will fail and only the hypervisor console will work.
-- The `one-context` check proves only that the component is installed, not that the CONTEXT ISO of
-  future clones includes `USERNAME` and `SSH_PUBLIC_KEY`.
+If the SSH policy cannot be enforced, the extension and all sshd files are restored and the script stops
+before deleting anything. This happens if:
 
-**Sudo and CIS Level 2.** By default, `one-context` with `USERNAME_SUDO=YES` writes `NOPASSWD:ALL`,
-which conflicts with CIS L2 (`sudo_remove_nopasswd`). For strict CIS compliance, set
-`USERNAME_SUDO=NO`, provide `PASSWORD` or `CRYPTED_PASSWORD` (used only for `sudo`; SSH password
-auth stays disabled), and set `START_SCRIPT="usermod -aG wheel <user>"`. *(Not yet verified on a
-live VM deployment.)*
+- a `Match` block sets a policy keyword to another value, or contains an `Include`;
+- `sshd.service` or `/etc/sysconfig/sshd` passes `-o` or `-f`, or the unit has another `EnvironmentFile`;
+- a conflicting file cannot be edited.
+
+sshd is not reloaded during the run: open sessions stay until the final stage.
+
+## The final stage
+
+A shell writes its history when it ends, so a cleanup followed by a normal power off puts the commands
+of the old VM back into the image. After a verified run the script therefore starts a systemd unit
+(`one-golden-final`) that:
+
+1. stops sshd, crond, chronyd and NetworkManager, and kills every process that has a terminal (SIGKILL);
+2. stops auditd and journald, cleans everything again and repeats all checks;
+3. removes the backup of the old sshd files, `/root/.ssh/authorized_keys` and the script itself;
+4. runs `fstrim` if the disk supports it, and powers off without the usual service shutdown.
+
+If anything fails, the VM stays on and **is not a finished image**: the reason is in
+`/run/one-golden-final.log`, the script and the root keys are still there, and logging runs again. If
+root could log in with a key before the run, sshd allows this again until the next boot; the files on the
+disk keep the closed policy.
 
 ## Regular local users
 
 **Preserved** (never removed): `root`; any UID 0 account; `nobody`, `nfsnobody`; UIDs outside
 `UID_MIN..UID_MAX` from `/etc/login.defs` (defaults 1000..60000); accounts whose shell is nologin,
-false, halt, shutdown or sync; users in `KEEP_USERS` / `--keep-users`.
+false, halt, shutdown or sync; users in `KEEP_USERS` / `--keep-users`. Kept users (also all regular users with `REMOVE_LOCAL_USERS=0`)
+are added to `sshusers`; without that they could not log in over SSH.
 
 **Removed**: every other account in the UID range with a login shell. **An empty shell means
 `/bin/sh` (login), so a regular user in range with an empty shell is removed.** Per user, in order:
@@ -146,40 +169,50 @@ SSH policy (`sshd -G -dd`, `Match` blocks, and start options in the
 | Local users | Regular accounts as above: home (if safe), SSH keys, cron/at, sudo rules, mail, linger, runtime dir, personal group |
 | SSH host keys | `/etc/ssh/ssh_host_*` (`REMOVE_SSH_HOST_KEYS=1`, default). Clones generate unique keys via `sshd-keygen@`. |
 | Root SSH client files | `/root/.ssh/id_*`, `/root/.ssh/known_hosts`, `/root/.ssh/known_hosts.old`. `/root/.ssh/` stays. |
-| Journal and daemons | `auditctl -e 0` (warns and continues if immutable), stops active units among `rsyslog.service`, `systemd-journald.service` (and its sockets), and `systemd-random-seed.service` before step 10; removes journal directories and `imjournal.state`. |
+| Journal and daemons | auditd is stopped by SIGTERM (works with immutable rules too), then rsyslog, journald with its sockets, and `systemd-random-seed`; journal directories and `imjournal.state` are removed. The daemons are started again if the VM stays on. |
 | Logs | Rotated/dated archives (`*.gz`, `*.xz`, `*.bz2`, `*.N`, `*-YYYYMMDD*`), `/var/log/anaconda`. Other regular files in `/var/log` and `/var/log/audit` are truncated (except `*.db*`). Deletes `wtmpdb` and `lastlog2` databases; truncates `wtmp`, `btmp`, `lastlog`, `messages`, `secure`, `audit.log`. |
 | Temp files | Everything in `/tmp` and `/var/tmp` (including `oscap.*` and session `ssh-*` agent sockets; session stays open, agent keys are lost). Keeps `systemd-private-*`, `.X11-unix`, `.ICE-unix`, `.font-unix`, `.XIM-unix`, `lost+found`. |
-| Installer and OpenSCAP | `anaconda-ks.cfg`, `/root/one-context-*.rpm`, `/root/cis-audit` (`REMOVE_CIS_AUDIT=1`) |
-| Shell and tool history | In `/root` and `/home` (depth 2): `.bash_history`, `.zsh_history`, `.sh_history`, `.python_history`, `.mysql_history`, `.psql_history`, `.viminfo`, `.lesshst`, `.wget-hsts`. Root's `.bash_history` is recreated empty with mode 0600. |
+| Installer and OpenSCAP | `anaconda-ks.cfg`, `/root/one-context-*.rpm`, `/root/one-golden-*.tar.gz`, `/root/.cache`, `/root/cis-audit` (`REMOVE_CIS_AUDIT=1`) |
+| Shell and tool history | In `/root` and `/home` (depth 5): `.*history*`, `fish_history`, `search_history`, `.viminfo*`, `.lesshst`, `.wget-hsts`. Root's `.bash_history` is recreated empty with mode 0600. |
+| Mail | Postfix queues (`maildrop`, `incoming`, `active`, `deferred`, ...), `/var/spool/mail/root` |
+| Crash reports | `/var/lib/systemd/coredump/*`, `/var/crash/*` |
+| one-context | `/var/lib/one-context/tmp/*` |
 | Account backups | `/etc/{shadow,passwd,group,gshadow,subuid,subgid}-`; `/etc/security/opasswd` truncated. Live `/etc/shadow` stays. |
 | Package history & cache | DNF4 `/var/lib/dnf/history.sqlite*`; DNF5 `transaction_history.sqlite*` under `/usr/lib/sysimage/libdnf5` and `/var/lib/libdnf5`; `dnf clean all` / `dnf5 clean all` (skipped if same binary via `readlink -f`). rpmdb stays. |
 | Identity and entropy | `/etc/machine-id` (emptied, mode 0444 if created), `/var/lib/dbus/machine-id`, `/var/lib/systemd/random-seed` (its service is stopped first), `/var/lib/systemd/credential.secret` |
-| Network | NM `seen-bssids`, `timestamps`, `secret_key`, `*.lease`; all `*.nmconnection` profiles (`CLEAN_NM_PROFILE=1`) |
+| Network | NM `seen-bssids`, `timestamps`, `secret_key`, `*.lease`; all `*.nmconnection` profiles (`CLEAN_NM_PROFILE=1`); `/etc/resolv.conf` is emptied |
+| Hostname | `/etc/hostname` and the `# one-contextd` lines of `/etc/hosts` (`RESET_HOSTNAME=1`) |
 | AIDE | `/var/lib/aide/aide.db.gz`, `aide.db.new.gz` (`CLEAN_AIDE_DB=1`) |
-| Root SSH key | `/root/.ssh/authorized_keys` (step 12, after verification) |
-| Itself | `/root/run` if the script lives there; otherwise only the script file |
+| Root SSH key | `/root/.ssh/authorized_keys` (final stage, after verification) |
+| Backup of the sshd files | The one made by this run; it describes the old VM |
+| Itself | The whole directory if it is `/root/run` or `/root/one-golden*`; otherwise the script file and `one-context/` next to it |
 
 ## What it keeps
 
-`root` and preserved accounts; `one-context`, CONTEXT ISO and hostname; rpmdb and installed
-packages (removing postfix fails CIS `package_postfix_installed`); `/etc/passwd`, `/etc/shadow`,
-`/etc/group`; `/root/.ssh/` directory; existing `sshd` config (unless the SSH policy requires
-`/etc/ssh/sshd_config.d/00-00-one-golden.conf`); SSH host keys only if `REMOVE_SSH_HOST_KEYS=0`
-(shared across clones).
-
-**CIS Level 2 immutable auditd.** If `auditctl -s` reports `enabled 2`, auditing cannot be disabled
-without a reboot. The script warns and continues; verification warns (not FAIL) if new records
-reached `audit.log`. Clean `audit.log` offline if it must be zero bytes.
+`root`, **with its password** (see below), and preserved accounts; `one-context`, the extension and its
+backup; rpmdb and installed packages (removing postfix fails CIS `package_postfix_installed`); the
+directory `/root/.ssh/`; SSH host keys only if `REMOVE_SSH_HOST_KEYS=0` (then all clones share them).
 
 ## Known limits
 
-- **One-context check proves only installation.** Verify `USERNAME` and `SSH_PUBLIC_KEY` in the
-  CONTEXT ISO template; without `USERNAME`, clones will be unreachable over SSH.
-- **CIS scans read every sshd file.** `PermitRootLogin yes` left in another drop-in fails
-  `sshd_disable_root_login` although the effective value is `no`; set it to `no` there too.
-- **`/etc/skel` files with mode 0644** fail `file_permission_user_init_files` for the context user.
-  Set `chmod 0740 /etc/skel/.bash*` in the image before the cleanup.
-- **Mixed sudoers edits require `visudo`.** Without `visudo`, editing is refused and the user stays.
+- **`USERNAME` and `SSH_PUBLIC_KEY` cannot be checked in advance.** They come from the VM template.
+- **The root password hash stays in the image** and is the same on all clones. It works only on the
+  console. `--lock-root-password` locks it; then a VM with a broken context has no console login either.
+- **Changing `USERNAME` in the context of a running VM** creates the new user and moves the sudo rule. The
+  old user is not deleted, keeps the key and stays in `sshusers`.
+- **Partitions.** The script does not change them. If `/` is not the last partition, one-context cannot
+  grow it: put `/` last, or on LVM, when the image is built.
+- **Deleted data stays in free blocks** if the virtual disk does not support discard (`fstrim` then has
+  no effect). Process the powered-off disk with `virt-sparsify --in-place` if that matters.
+- **Processes without a terminal.** A service of your own that writes its files all the time may write
+  once more between the last check and the power off. Stop it before the run.
+- **CIS exceptions**: `grub2_password` (agreed: no GRUB password) and
+  `service_systemd-journal-upload_enabled` (needs a remote log server).
+- **CIS and `/etc/skel`**: files with mode 0644 fail `file_permission_user_init_files` for the context
+  user. Run `chmod 0640 /etc/skel/.bash*` before the cleanup.
+- **SELinux with one-context 6.6.1**: `chpasswd` is denied writing to the script output log of
+  one-context. This is a vendor defect; the password is still set.
+- **Mixed sudoers edits require `visudo`.** Without it, editing is refused and the user stays.
 
 ## Settings
 
@@ -193,54 +226,47 @@ Top of `prepare-golden-image.sh` (`1` = on, `0` = off):
 | `REMOVE_CIS_AUDIT` | `1` | Remove `/root/cis-audit` |
 | `CLEAN_NM_PROFILE` | `1` | Remove `*.nmconnection` profiles |
 | `CLEAN_AIDE_DB` | `1` | Remove AIDE database |
-| `REMOVE_SELF` | `1` | Remove script after success (and `/root/run` if inside it) |
-| `REMOVE_ROOT_AUTHORIZED_KEYS` | `1` | Remove `/root/.ssh/authorized_keys` after verification |
+| `REMOVE_SELF` | `1` | Remove the script after success |
+| `RESET_HOSTNAME` | `1` | Remove `/etc/hostname` and the context lines of `/etc/hosts` |
+| `LOCK_ROOT_PASSWORD` | `0` | `1` locks the root password (`--lock-root-password`) |
+| `REMOVE_ROOT_AUTHORIZED_KEYS` | `1` | Remove `/root/.ssh/authorized_keys` in the final stage |
 | `REMOVE_SSH_HOST_KEYS` | `1` | Remove `/etc/ssh/ssh_host_*` (`0` keeps shared keys) |
 | `POWEROFF` | `1` | Power off after clean, verified run (`--no-poweroff` sets `0`) |
 
 ## CLI flags and behaviour
 
-Flags: (none) dry-run; `--apply`; `--no-poweroff`; `--terminate-user-sessions` (default, kept for compatibility);
+Flags: (none) dry-run; `--apply`; `--no-poweroff`; `--lock-root-password`; `--terminate-user-sessions` (default, kept for compatibility);
 `--keep-users <list>` / `--keep-users=<list>` (repeatable; empty or `-*` exits 2); `-h` / `--help`.
 
 | Situation | Result |
 |-----------|--------|
-| Dry-run (no args) | Pre-flight issues shown as warnings; nothing changes (no drop-in written); exit 0 |
+| Dry-run (no args) | Pre-flight issues shown as warnings; nothing changes; exit 0 |
 | Not root | `Must run as root`, exit 1 |
 | Bad argument / invalid `--keep-users` | Exit 2 |
-| Pre-flight failure on `--apply` (`sshd -G -dd`, `sshd` disabled/masked, no `one-context`) | Exit 1 before any change |
-| SSH policy still unmet after writing drop-in | Drop-in removed, exit 1 before any other change |
+| Pre-flight failure on `--apply` | Exit 1 before any change |
+| SSH policy cannot be enforced | Extension and sshd files restored, exit 1 before anything is deleted |
 | Non-AlmaLinux host | Warning only |
-| Missing optional component (`auditctl`, `dnf`, `rsyslog`, journald, …) | Skipped, not an error |
-| Clean, verified `--apply` | Step 12 removes `authorized_keys`, step 13 removes script, step 14 powers off; exit 0 |
-| Clean, verified `--apply --no-poweroff` | Same, VM stays on; exit 0. With default `REMOVE_ROOT_AUTHORIZED_KEYS=1`, new SSH key logins are no longer possible. |
-| Error or verification FAIL | Exit 1; `authorized_keys` and script kept; no poweroff |
+| Missing optional component (`dnf`, `rsyslog`, journald, ...) | Skipped, not an error |
+| Clean, verified `--apply` | Exit 0, all sessions are closed, the final stage powers the VM off |
+| Clean, verified `--apply --no-poweroff` | Exit 0; the VM, the script and the root keys stay. **Not a finished image**: run again without the flag |
+| Error or verification FAIL | Exit 1; root keys and script kept; no final stage, no power off |
+| Final stage fails | VM stays on, reason in `/run/one-golden-final.log`; fix it and run again |
 | Sudoers failure or ambiguous rule | Exit 1; account untouched and `userdel` skipped |
-| `poweroff` itself fails | Cleanup, key removal and self-removal are already done; script is gone; exit 1. Power off manually and do not boot it again (see [INSTALL.md](INSTALL.md)). |
 
 ## Tests
 
 ```bash
-bash test.sh     # expects: TOTAL: PASS=279 FAIL=0 (13 parallel groups)
+bash test.sh     # expects: TOTAL: PASS=314 FAIL=0
 ```
 
-As root, the non-root check and ancestor-process check are skipped (2 `SKIP` lines): `PASS=274 FAIL=0`.
+As root, the non-root check and the ancestor-process check are skipped (2 `SKIP` lines): `PASS=309 FAIL=0`.
 
-Tests run on an isolated copy of the script (only `ROOT_PREFIX` and the root check rewritten) with
-stubbed commands (`sshd`, `systemctl`, `journalctl`, `auditctl`, `dnf`, `who`,
-`loginctl`, `pgrep`, `pkill`, `usermod`, `userdel`, `groupdel`, `visudo`, `install`, `poweroff`,
-`find` with `-uid` shim). Fixture UIDs start at 5000 so they do not collide with the runner UID.
+Tests run on an isolated copy of the script and the extension (only `ROOT_PREFIX` and the root check are
+rewritten) with stubbed commands. Fixture UIDs start at 5000 so they do not collide with the runner UID.
 
-Not covered by the fixture:
-
-- real `/proc/self/mountinfo` mountpoint checks (no mountinfo fixture)
-- `dnf5 clean all` (no `dnf5` stub)
-- `KEEP_USERS` set in script variable; space-separated or repeated `--keep-users`
-- non-AlmaLinux warning; failures of `auditctl -e 0` or `journalctl`
-
-## Not covered
-
-- First boot of a clone (`machine-id`, `sshd-keygen@`, `one-context`, networking).
-- Login records written on logout (`wtmp`, `btmp`, `lastlog`); clean offline if needed (see [INSTALL.md](INSTALL.md)).
-- CIS/OpenSCAP remediation, `fstrim` or `virt-sparsify`.
-- Full test on a disposable clone before production use.
+Release 1.7.0 was also checked on real AlmaLinux 10 VMs (QEMU, SELinux enforcing, immutable audit rules):
+preparation from an interactive root session and through `sudo systemd-run`, inspection of the powered-off
+disk, first boot of a clone, all context variables on a running VM, reboot, update of one-context from
+6.6.1 to 7.5.80, a failing final stage, rollback, and CIS Level 1 and 2 scans before and after. The
+results are in [CHANGELOG.md](CHANGELOG.md). It was **not** checked: `virt-sparsify`, LVM, IPv6-only
+networks, an image build inside OpenNebula itself.

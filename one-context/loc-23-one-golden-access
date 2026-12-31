@@ -58,12 +58,14 @@ yes_no() {
     printf -v "$1" '%s' "$value"
 }
 
-# Replace file $1 with stdin, mode $2, atomically. The temporary name has a dot: sudo and sshd ignore it.
+# Replace file $1 with stdin, mode $2, atomically, if the command in $3... accepts the new file.
+# The temporary name has a dot: sudo ignores it, and sshd reads only *.conf.
 write_file() {
-    local tmp
-    tmp="$(mktemp "${1%/*}/.one-golden.XXXXXX")" || return 1
-    if cat > "$tmp" && chmod "$2" "$tmp" && mv -f -- "$tmp" "$1"; then
-        restorecon -- "$1" >/dev/null 2>&1 || true
+    local file="$1" mode="$2" tmp
+    shift 2
+    tmp="$(mktemp "${file%/*}/.one-golden.XXXXXX")" || return 1
+    if cat > "$tmp" && chmod "$mode" "$tmp" && { [ "$#" -eq 0 ] || "$@" "$tmp" >/dev/null 2>&1; } && mv -f -- "$tmp" "$file"; then
+        restorecon -- "$file" >/dev/null 2>&1 || true
         return 0
     fi
     rm -f -- "$tmp"
@@ -83,7 +85,7 @@ set_sudo() {
         return
     fi
     [ "$SUDO_NOPASSWD" = NO ] || rule="NOPASSWD:ALL"
-    if ! write_file "$SUDOERS" 0440 <<< "$USERNAME ALL=(ALL) $rule" || ! visudo -c -f "$SUDOERS" >/dev/null 2>&1; then
+    if ! write_file "$SUDOERS" 0440 visudo -c -f <<< "$USERNAME ALL=(ALL) $rule"; then
         rm -f -- "$SUDOERS"
         err "cannot write a valid $SUDOERS, '$USERNAME' has no sudo rule"
         return
@@ -116,7 +118,7 @@ set_group() {
 set_root_keys() {
     local keys="" rest=""
     if [ "$PERMIT_ROOT" = YES ] && [ "$USERNAME" != root ]; then
-        keys="$(printf '%s\n%s\n' "${SSH_PUBLIC_KEY:-}" "${EC2_PUBLIC_KEY:-}" | tr -d '\r' | awk 'NF && !seen[$0]++')"
+        keys="$(printf '%s\n%s\n' "${SSH_PUBLIC_KEY:-}" "${EC2_PUBLIC_KEY:-}" | tr -d '\r' | awk 'NF && !/^[[:space:]]*#/ && !seen[$0]++')"   # no comments: they could imitate the markers
     fi
     if [ -f "$ROOT_KEYS" ]; then
         rest="$(awk -v b="$KEYS_BEGIN" -v e="$KEYS_END" '$0 == b { skip = 1 } !skip { print } $0 == e { skip = 0 }' "$ROOT_KEYS")"
@@ -168,8 +170,10 @@ check_effective() {
         "pubkeyauthentication yes" "authenticationmethods publickey" "allowgroups $GROUP"; do
         grep -qixF -- "$want" <<< "$conf" || err "effective SSH setting for '$1' is not '$want'"
     done
-    conf="$(grep -E '^(allow|deny)(users|groups) ' <<< "$conf" | grep -vxF "allowgroups $GROUP" | tr '\n' ';')"
-    [ -z "$conf" ] || err "other SSH access limits are in effect: $conf"
+    want="$(grep -E '^allow(users|groups) ' <<< "$conf" | grep -vxF "allowgroups $GROUP" | tr '\n' ';')"
+    [ -z "$want" ] || err "other SSH access lists are in effect: $want"
+    want="$(grep -E '^deny(users|groups) ' <<< "$conf" | tr '\n' ';')"
+    [ -z "$want" ] || log "sshd refuses some users: $want"
 }
 
 USERNAME="${USERNAME:-root}"

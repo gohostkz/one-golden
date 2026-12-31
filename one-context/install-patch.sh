@@ -66,6 +66,9 @@ differences() {
 # missing ones as a line in "absent". A directory is saved and restored as a whole.
 backup() {
     local dir last p
+    for p in "$@"; do
+        [[ "$p" == /*[!/] ]] || { echo "not an absolute path without a final slash: $p" >&2; return 1; }
+    done
     mkdir -p "$BACKUPS" && chmod 0700 "$BACKUPS" || return 1
     last="$(find "$BACKUPS" -mindepth 1 -maxdepth 1 -name '[0-9]*' -printf '%f\n' | sort | tail -n 1)"
     printf -v dir '%s/%04d' "$BACKUPS" "$(( 10#${last:-0} + 1 ))"
@@ -82,7 +85,7 @@ backup() {
 }
 
 rollback() {
-    local dir p
+    local dir p new
     dir="$(find "$BACKUPS" -mindepth 1 -maxdepth 1 -name '[0-9]*' 2>/dev/null | sort | tail -n 1)"
     [ -n "$dir" ] || die "no backup in $BACKUPS"
     systemctl disable "$AIDE_UNIT" >/dev/null 2>&1 || true
@@ -90,9 +93,13 @@ rollback() {
         rm -rf --one-file-system -- "${ROOT_PREFIX}${p}" || die "cannot remove $p"
     done < "$dir/absent"
     while IFS= read -r p; do
-        rm -rf --one-file-system -- "${ROOT_PREFIX}${p}"
+        # The current file stays until its replacement is completely written
+        new="${ROOT_PREFIX}${p}.one-golden-new"
+        rm -rf --one-file-system -- "$new"
         mkdir -p "${ROOT_PREFIX}${p%/*}"
-        cp -a -- "$dir/files${p}" "${ROOT_PREFIX}${p}" || die "cannot restore $p from $dir"
+        cp -a -- "$dir/files${p}" "$new" || die "cannot restore $p from $dir"
+        rm -rf --one-file-system -- "${ROOT_PREFIX}${p}"
+        mv -T -- "$new" "${ROOT_PREFIX}${p}" || die "cannot restore $p, its copy is $new"
         restorecon -R -- "${ROOT_PREFIX}${p}" >/dev/null 2>&1 || true
     done < "$dir/saved"
     systemctl daemon-reload >/dev/null 2>&1 || true
