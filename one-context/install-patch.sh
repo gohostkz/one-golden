@@ -75,7 +75,10 @@ backup() {
     mkdir -m 0700 "$dir" "$dir/files" && : > "$dir/absent" && : > "$dir/saved" || return 1
     for p in "$@"; do
         if [ -e "${ROOT_PREFIX}${p}" ] || [ -L "${ROOT_PREFIX}${p}" ]; then
-            mkdir -p "$dir/files${p%/*}" && cp -a -- "${ROOT_PREFIX}${p}" "$dir/files${p}" || return 1
+            if ! mkdir -p "$dir/files${p%/*}" || ! cp -a -- "${ROOT_PREFIX}${p}" "$dir/files${p}"; then
+                rm -rf --one-file-system -- "$dir"   # an incomplete backup must not be used by rollback
+                return 1
+            fi
             printf '%s\n' "$p" >> "$dir/saved"
         else
             printf '%s\n' "$p" >> "$dir/absent"
@@ -98,8 +101,9 @@ rollback() {
         rm -rf --one-file-system -- "$new"
         mkdir -p "${ROOT_PREFIX}${p%/*}"
         cp -a -- "$dir/files${p}" "$new" || die "cannot restore $p from $dir"
-        rm -rf --one-file-system -- "${ROOT_PREFIX}${p}"
-        mv -T -- "$new" "${ROOT_PREFIX}${p}" || die "cannot restore $p, its copy is $new"
+        # mv replaces a file in one step; a directory has to be removed first
+        [ ! -d "${ROOT_PREFIX}${p}" ] || rm -rf --one-file-system -- "${ROOT_PREFIX}${p}" || die "cannot replace $p, its copy is $new"
+        mv -fT -- "$new" "${ROOT_PREFIX}${p}" || die "cannot restore $p, its copy is $new"
         restorecon -R -- "${ROOT_PREFIX}${p}" >/dev/null 2>&1 || true
     done < "$dir/saved"
     systemctl daemon-reload >/dev/null 2>&1 || true

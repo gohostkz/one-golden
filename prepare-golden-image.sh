@@ -129,13 +129,16 @@ PURGE_DESC=()             # descriptions of purged items, re-checked in step 11
 FINAL_LOG="/run/one-golden-final.log"   # in memory, not part of the image
 ROOT_SSH_MARK="${ROOT_PREFIX}/run/one-golden-root-ssh"   # exists if root could log in by key before the run
 ROOT_KEYS_COPY="${ROOT_PREFIX}/run/one-golden-root-keys"  # in memory, put back if the power off fails
+ROOT_SSH_NOW=0
 SELF_TARGETS=()           # what self-removal deletes
+SELF_COPY="${ROOT_PREFIX}/run/one-golden-script"          # in memory, put back if the power off fails
+RECOVERY_UNIT="one-golden-recovery-sshd.service"
 FINAL_STOP=( sshd.service crond.service chronyd.service NetworkManager.service )   # they write state or logs
 FINAL_VARS=( FINAL_STOP ROOT_PREFIX APPLY FAILED VERIFY_FAILED PREFLIGHT_FAILED DAEMONS_STOPPED REMOVE_LOCAL_USERS KEEP_USERS
     RESET_HOSTNAME LOCK_ROOT_PASSWORD REMOVE_SSH_HOST_KEYS TARGET_USERS REMOVED_USERS PRESERVED_USERS
     PRESERVED_SERVICE_HIGH PRESERVED_SNAPSHOT PURGE_DESC PURGE_SETS SSH_GROUP SSHD_POLICY SSHD_DROPIN AWK_SSHD
     AWK_SUDOERS SUDO_ACTIVE_RE LOG_ARCHIVE_PRED HISTORY_PRED TMP_KEEP_PRED FINAL_LOG
-    REMOVE_ROOT_AUTHORIZED_KEYS ROOT_SSH_MARK ROOT_KEYS_COPY SELF_TARGETS )
+    REMOVE_ROOT_AUTHORIZED_KEYS ROOT_SSH_MARK ROOT_KEYS_COPY SELF_TARGETS SELF_COPY RECOVERY_UNIT )
 PURGE_SETS=()             # newline-separated absolute patterns for each PURGE_DESC entry
 SUDO_EDITED=()            # sudoers files changed for the current user (rolled back on failure)
 
@@ -554,10 +557,13 @@ check_ssh_preflight() {
         pfail "sshd -G failed (sshd missing or configuration invalid)"
         return
     fi
-    # Remembered until the next boot, because the policy written below hides it from a repeated run
-    if [ "$APPLY" -eq 1 ] && [ -s "${ROOT_PREFIX}/root/.ssh/authorized_keys" ] \
-        && grep -qxE 'permitrootlogin (yes|without-password|prohibit-password)' <<< "$conf"; then
-        : > "$ROOT_SSH_MARK"
+    # Can root log in by key now? Access lists count only if they name root.
+    if [ -s "${ROOT_PREFIX}/root/.ssh/authorized_keys" ] \
+        && grep -qxE 'permitrootlogin (yes|without-password|prohibit-password)' <<< "$conf" \
+        && grep -qx 'pubkeyauthentication yes' <<< "$conf" \
+        && ! grep -qxE 'deny(users|groups) .*root.*' <<< "$conf" \
+        && { ! grep -qE '^allow(users|groups) ' <<< "$conf" || grep -qxE 'allow(users|groups) root' <<< "$conf"; }; then
+        ROOT_SSH_NOW=1
     fi
     limits="$(grep -E '^deny(users|groups) ' <<< "$conf" | tr '\n' ';')"
     [ -z "$limits" ] || log_warn "sshd refuses some users; the context user must not match: $limits"
@@ -573,7 +579,10 @@ ensure_ssh_policy() {
     ! write_ssh_policy || return 0
     [ "$APPLY" -eq 1 ] || return 1
     while [ "$(count_backups)" -gt "$before" ]; do
-        act_cmd bash "$PATCH_DIR/install-patch.sh" rollback || break
+        if ! act_cmd bash "$PATCH_DIR/install-patch.sh" rollback; then
+            log_error "The SSH policy cannot be enforced, and the previous sshd files are NOT fully restored: see /var/lib/one-golden/backup. Nothing was deleted. Keep this session open."
+            return 1
+        fi
     done
     fail "cannot enforce the SSH policy (reasons above); the previous files are restored, nothing was deleted"
     return 1
@@ -1230,26 +1239,27 @@ verify_all() {
 
 # Kill every process that has a terminal: SIGKILL leaves a shell no chance to write its history
 kill_terminals() {
+    local try
     local -a pids=()
-    for _ in 1 2 3 4 5; do
+    for try in 1 2 3 4 5 6; do
         mapfile -t pids < <(ps -eo pid=,tty=,comm= | awk '$2 != "?" && $3 != "agetty" { print $1 }')
         [ "${#pids[@]}" -gt 0 ] || return 0
+        [ "$try" -lt 6 ] || break
         echo "+ kill -KILL ${pids[*]}"
         kill -KILL "${pids[@]}" 2>/dev/null
         sleep 1
     done
-    fail "processes with a terminal are still running"
+    fail "processes with a terminal are still running: ${pids[*]}"
 }
 
 # Last changes of a verified image. Until here the script and the root keys stay, for another try.
 remove_access_and_self() {
     local d keys="${ROOT_PREFIX}/root/.ssh/authorized_keys"
-    # Backups of the sshd files describe this VM; the backup of the extension stays for its rollback
-    for d in "${ROOT_PREFIX}/var/lib/one-golden/backup"/[0-9]*; do
-        ! grep -qs '^/etc/ssh/' "$d/saved" "$d/absent" || act_cmd rm -rf --one-file-system -- "$d"
-    done
     if [ "$REMOVE_ROOT_AUTHORIZED_KEYS" -eq 1 ]; then
-        [ ! -f "$keys" ] || cp -p -- "$keys" "$ROOT_KEYS_COPY"
+        if [ -f "$keys" ] && ! cp -p -- "$keys" "$ROOT_KEYS_COPY"; then
+            fail "cannot save the root keys in $ROOT_KEYS_COPY"
+            return
+        fi
         act_cmd rm -f -- "$keys"
         verify_fn "root authorized_keys is absent" path_is_absent "$keys"
     fi
@@ -1260,22 +1270,40 @@ remove_access_and_self() {
         act_cmd rm -f -- "${ROOT_PREFIX}/etc/shadow-"   # usermod saves the old hash there
         verify_fn "root password is locked" verify_root_locked
     fi
-    [ "${#SELF_TARGETS[@]}" -eq 0 ] || act_cmd rm -rf --one-file-system -- "${SELF_TARGETS[@]}"
+    ! has_errors || return
+    # Backups of the sshd files describe this VM; the backup of the extension stays for its rollback
+    for d in "${ROOT_PREFIX}/var/lib/one-golden/backup"/[0-9]*; do
+        ! grep -qs '^/etc/ssh/' "$d/saved" "$d/absent" || act_cmd rm -rf --one-file-system -- "$d"
+    done
+    if [ "${#SELF_TARGETS[@]}" -gt 0 ]; then
+        if ! mkdir -m 0700 "$SELF_COPY" || ! cp -a -- "${SELF_TARGETS[@]}" "$SELF_COPY/"; then
+            log_warn "no copy of the script in $SELF_COPY"
+        fi
+        act_cmd rm -rf --one-file-system -- "${SELF_TARGETS[@]}"
+    fi
 }
 
 # The VM stays on after a failure. If root could log in by key before the run, sshd is started so that
 # this works again until the next boot; the files on the disk keep the closed policy.
 restore_access() {
+    local t
     systemctl start "${FINAL_STOP[@]:1}" 2>/dev/null || true
     [ "$ROOT_LOCKED_NOW" -eq 0 ] || usermod -U root || true
     if [ -f "$ROOT_KEYS_COPY" ]; then
         cp -p -- "$ROOT_KEYS_COPY" "${ROOT_PREFIX}/root/.ssh/authorized_keys"
         restorecon -- "${ROOT_PREFIX}/root/.ssh/authorized_keys" >/dev/null 2>&1 || true
     fi
+    for t in "${SELF_TARGETS[@]}"; do
+        [ -e "$t" ] || [ ! -e "$SELF_COPY/${t##*/}" ] || cp -a -- "$SELF_COPY/${t##*/}" "$t"
+    done
     if [ -e "$ROOT_SSH_MARK" ]; then
         systemctl start sshd-keygen.target 2>/dev/null || true
-        systemd-run --quiet --collect --unit=one-golden-recovery-sshd -p KillMode=process \
-            /usr/sbin/sshd -D -o PermitRootLogin=prohibit-password -o AllowGroups=root && return 0
+        if systemd-run --quiet --collect --unit="$RECOVERY_UNIT" -p KillMode=process \
+            /usr/sbin/sshd -D -o PermitRootLogin=prohibit-password -o AllowGroups=root; then
+            sleep 2
+            ! systemctl is-active --quiet "$RECOVERY_UNIT" || return 0
+        fi
+        log_warn "sshd for root did not start, using sshd.service: only the console may work now"
     fi
     systemctl start sshd.service 2>/dev/null || true
 }
@@ -1286,8 +1314,9 @@ final_stage() {
     FAILED=0
     VERIFY_FAILED=0
     ROOT_LOCKED_NOW=0
+    rm -rf --one-file-system -- "$ROOT_KEYS_COPY" "$SELF_COPY"
     step "12. Final stage: close all sessions, clean again, verify, power off"
-    for u in "${FINAL_STOP[@]}"; do
+    for u in "${FINAL_STOP[@]}" "$RECOVERY_UNIT"; do
         ! systemctl is-active --quiet "$u" 2>/dev/null || act_cmd systemctl stop "$u"
     done
     kill_terminals
@@ -1403,12 +1432,20 @@ fi
 
 # ---------------------------------------------------------------
 step "0b. OneContext extension and SSH policy: no root login, no passwords, keys only, group $SSH_GROUP"
+if [ "$APPLY" -eq 1 ]; then
+    # Kept until the next boot: on a repeated run our own policy hides how it was before
+    if [ "$ROOT_SSH_NOW" -eq 1 ]; then
+        : > "$ROOT_SSH_MARK"
+    elif [ ! -f "$SSHD_DROPIN" ]; then
+        rm -f -- "$ROOT_SSH_MARK"
+    fi
+fi
 if [ -n "$PATCH_DIR" ]; then
     ensure_ssh_policy || exit 1
 fi
 # sshd lets in only this group: without it a kept user would lose access
 if [ "$REMOVE_LOCAL_USERS" -eq 0 ]; then
-    discover_local_users || true
+    discover_local_users || fail "cannot read the local users, so they are not in $SSH_GROUP"
     kept=( "${TARGET_USERS[@]}" )   # regular users, none of them is removed
     TARGET_USERS=()
 else
@@ -1618,7 +1655,7 @@ if has_errors; then
     exit 1
 fi
 if [ "$APPLY" -eq 0 ]; then
-    log_info "This was a dry-run, nothing was changed. To clean up: bash /root/run/prepare-golden-image.sh --apply"
+    log_info "This was a dry-run, nothing was changed. To clean up: bash $SCRIPT_PATH --apply"
     [ "$POWEROFF" -eq 1 ] && echo "  [dry-run] a successful --apply would close all sessions, clean once more, remove root authorized_keys and this script, and power off (use --no-poweroff to skip)"
     exit 0
 fi

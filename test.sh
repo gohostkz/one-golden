@@ -611,7 +611,7 @@ grp_ssh_policy_a() {
     STUB_FAIL=poweroff go --apply
     check "failed final stage: root key login works again until the next boot" 'called "^systemd-run .*recovery-sshd.*PermitRootLogin=prohibit-password" && kept root/.ssh/authorized_keys && grep -qx "PermitRootLogin no" "$FX/$DROPIN"'
     fresh; STUB_FAIL=poweroff go --apply
-    check "failed final stage: root login is not opened if it was closed before" '! called "recovery-sshd" && called "^systemctl start sshd.service"'
+    check "failed final stage: root login is not opened if it was closed before" '! called "^systemd-run .*recovery-sshd" && called "^systemctl start sshd.service"'
     fresh; put etc/ssh/sshd_config.d/10-ssh-access.conf <<< 'AllowGroups root wheel'; go --apply
     check "finished image: no backup of the sshd files, extension backup kept" '[ "$rc" -eq 0 ] && [ "$(ls "$FX/var/lib/one-golden/backup")" = 0001 ]'
 
@@ -747,7 +747,7 @@ grp_accounts_poweroff() {
     check "--no-poweroff: exit 0, not powered off, script kept, not called a finished image" '[ "$rc" -eq 0 ] && ! called "^systemctl poweroff|^systemd-run" && has "NOT a finished image" && kept root/run'
     check "--no-poweroff: logging daemons started again" 'called "^systemctl start .*systemd-journald" && [ ! -e "$STATE/stopped_systemd-journald.service" ]'
     fresh; sed -i 's/^root:!!:/root:$y$hash:/' "$FX/etc/shadow"; STUB_FAIL=poweroff go --apply --lock-root-password
-    check "failing poweroff: root keys and password work again" 'kept root/.ssh/authorized_keys && grep -q "^root:\$y" "$FX/etc/shadow"'
+    check "failing poweroff: script, root keys and password are back" 'kept root/.ssh/authorized_keys root/run/prepare-golden-image.sh root/run/one-context/install-patch.sh && grep -q "^root:\$y" "$FX/etc/shadow"'
     check "failing poweroff: reported, VM is not called an image" '[ "$(cat "$STATE/final_rc")" = 1 ] && has "ERROR: systemctl poweroff" && has "NOT a finished image"'
 }
 

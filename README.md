@@ -97,13 +97,14 @@ of the old VM back into the image. After a verified run the script therefore sta
 
 1. stops sshd, crond, chronyd and NetworkManager, and kills every process that has a terminal (SIGKILL);
 2. stops auditd and journald, cleans everything again and repeats all checks;
-3. removes the backup of the old sshd files, `/root/.ssh/authorized_keys` and the script itself;
+3. removes `/root/.ssh/authorized_keys`, the backup of the old sshd files and the script itself (copies stay
+   in `/run`, in memory, until the power off);
 4. runs `fstrim` if the disk supports it, and powers off without the usual service shutdown.
 
 If anything fails, the VM stays on and **is not a finished image**: the reason is in
 `/run/one-golden-final.log`, the script and the root keys are still there, and logging runs again. If
-root could log in with a key before the run, sshd allows this again until the next boot; the files on the
-disk keep the closed policy.
+root could log in with a key before the run, a temporary sshd (`one-golden-recovery-sshd`) allows this again
+until the next boot; the files on the disk keep the closed policy.
 
 ## Regular local users
 
