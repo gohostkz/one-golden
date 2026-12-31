@@ -1,5 +1,5 @@
 #!/bin/bash
-# one-golden 1.7.0: installs, checks and rolls back the OneContext extension.
+# one-golden 1.8.0: installs, checks and rolls back the OneContext extension.
 #
 #   install-patch.sh install         install or update; does nothing if everything is in place
 #   install-patch.sh verify          exit 0 if the installed files match this version
@@ -13,7 +13,7 @@ set -u
 set -o pipefail
 umask 022
 
-VERSION="1.7.0"
+VERSION="1.8.0"
 ROOT_PREFIX=""   # overridden ONLY in the tests
 HERE="$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd -P)" || exit 1
 LIB="/usr/local/lib/one-golden"

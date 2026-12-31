@@ -1,5 +1,5 @@
 #!/bin/bash
-# Tests for prepare-golden-image.sh v1.7.0 and the OneContext extension on a fake AlmaLinux 10 + OpenNebula + CIS tree.
+# Tests for prepare-golden-image.sh v1.8.0 and the OneContext extension on a fake AlmaLinux 10 + OpenNebula + CIS tree.
 # The copy under test gets ROOT_PREFIX=<fixture> and no root check; nothing else is rewritten.
 # PATH holds only stubs and a few basic tools, so no real system command can be reached.
 # Independent test groups run in parallel, each in its own subdirectory.
@@ -207,7 +207,6 @@ S
     # The final stage really runs here, in place of a separate unit
     stub systemd-run <<'S'
 [ "${STUB_FAIL:-}" != systemd-run ] || exit 1
-[[ " $* " != *recovery-sshd* ]] || exit 0
 bash "${@: -1}"; echo "$?" > "$STATE/final_rc"
 S
     stub ps <<< '[ ! -s "$STATE/tty_pid" ] || { kill -0 "$(cat "$STATE/tty_pid")" 2>/dev/null && echo "$(cat "$STATE/tty_pid") pts/7 bash"; }; echo "1 ? systemd"; echo "2 tty1 agetty"'
@@ -609,9 +608,11 @@ grp_ssh_policy_a() {
     fresh; put etc/ssh/sshd_config.d/00-complianceascode-hardening.conf <<< 'PermitRootLogin yes'
     set_sshd "permitrootlogin yes" "passwordauthentication yes" "kbdinteractiveauthentication yes" "pubkeyauthentication yes"
     STUB_FAIL=poweroff go --apply
-    check "failed final stage: root key login works again until the next boot" 'called "^systemd-run .*recovery-sshd.*PermitRootLogin=prohibit-password" && kept root/.ssh/authorized_keys && grep -qx "PermitRootLogin no" "$FX/$DROPIN"'
-    fresh; STUB_FAIL=poweroff go --apply
-    check "failed final stage: root login is not opened if it was closed before" '! called "^systemd-run .*recovery-sshd" && called "^systemctl start sshd.service"'
+    check "failed final stage: root stays closed over SSH, sshd runs with the policy" '! has "PermitRootLogin=" && ! called "PermitRootLogin|recovery" && grep -qx "PermitRootLogin no" "$FX/$DROPIN" && called "^systemctl start sshd.service"'
+    fresh; sed -i 's/^root:[^:]*:/root:$y$hash:/' "$FX/etc/shadow"; go
+    check "root with a password: no warning about the console" '! has "no usable password"'
+    sed -i 's/^root:[^:]*:/root:!!:/' "$FX/etc/shadow"; go
+    check "root without a password: warning about the console" 'has "root has no usable password"'
     fresh; put etc/ssh/sshd_config.d/10-ssh-access.conf <<< 'AllowGroups root wheel'; go --apply
     check "finished image: no backup of the sshd files, extension backup kept" '[ "$rc" -eq 0 ] && [ "$(ls "$FX/var/lib/one-golden/backup")" = 0001 ]'
 
@@ -747,7 +748,7 @@ grp_accounts_poweroff() {
     check "--no-poweroff: exit 0, not powered off, script kept, not called a finished image" '[ "$rc" -eq 0 ] && ! called "^systemctl poweroff|^systemd-run" && has "NOT a finished image" && kept root/run'
     check "--no-poweroff: logging daemons started again" 'called "^systemctl start .*systemd-journald" && [ ! -e "$STATE/stopped_systemd-journald.service" ]'
     fresh; sed -i 's/^root:!!:/root:$y$hash:/' "$FX/etc/shadow"; STUB_FAIL=poweroff go --apply --lock-root-password
-    check "failing poweroff: script, root keys and password are back" 'kept root/.ssh/authorized_keys root/run/prepare-golden-image.sh root/run/one-context/install-patch.sh && grep -q "^root:\$y" "$FX/etc/shadow"'
+    check "failing poweroff: script and root password are back" 'kept root/run/prepare-golden-image.sh root/run/one-context/install-patch.sh && grep -q "^root:\$y" "$FX/etc/shadow"'
     check "failing poweroff: reported, VM is not called an image" '[ "$(cat "$STATE/final_rc")" = 1 ] && has "ERROR: systemctl poweroff" && has "NOT a finished image"'
 }
 
@@ -973,23 +974,23 @@ grp_extension() {
     sed -i 's/^alice:[^:]*:/alice:*:/' "$FX/etc/shadow"; ctx USERNAME=alice
     check "no password: reported, no fallback to NOPASSWD" '[ "$rc" -eq 1 ] && has "has no password" && [ "$(rule)" = "alice ALL=(ALL) ALL" ]'
     printf 'own key\n' | put root/.ssh/authorized_keys
+    # State left by 1.7.0 with SSH_PERMIT_ROOT=YES
+    printf '%s\n' 'own key' '# --- BEGIN one-golden SSH_PERMIT_ROOT keys ---' k1 k2 '# --- END one-golden SSH_PERMIT_ROOT keys ---' | put root/.ssh/authorized_keys
+    sed -i '/^sshusers:/s/$/,root/' "$FX/etc/group"; sed -i 's/^PermitRootLogin no/PermitRootLogin prohibit-password/' "$FX/$DROPIN"
     ctx USERNAME=bob SSH_PERMIT_ROOT=YES SSH_PUBLIC_KEY=$'k1\nk2'
-    check "SSH_PERMIT_ROOT=YES: keys only, root in the group" '[ "$rc" -eq 0 ] && grep -qx "PermitRootLogin prohibit-password" "$FX/$DROPIN" && grep -q "^sshusers:.*root" "$FX/etc/group"'
-    check "SSH_PERMIT_ROOT=YES: context keys added, own key kept" '[ "$(grep -v "^#" "$FX/root/.ssh/authorized_keys")" = $'"'"'own key\nk1\nk2'"'"' ]'
-    before="$(snapshot)"; ctx USERNAME=bob SSH_PERMIT_ROOT=YES SSH_PUBLIC_KEY=$'k1\nk2'
-    check "SSH_PERMIT_ROOT=YES again: nothing changed" '[ "$before" = "$(snapshot)" ]'
-    ctx USERNAME=bob SSH_PUBLIC_KEY=$'k1\nk2'
-    check "back to the default: root closed, out of the group, keys removed" 'grep -qx "PermitRootLogin no" "$FX/$DROPIN" && ! grep -q "^sshusers:.*root" "$FX/etc/group" && [ "$(cat "$FX/root/.ssh/authorized_keys")" = "own key" ]'
-    ctx USERNAME=bob SSH_PERMIT_ROOT=YES SSH_PUBLIC_KEY=$'k1\n# --- END one-golden SSH_PERMIT_ROOT keys ---\nk9'
-    ctx USERNAME=bob
-    check "forged end marker in the keys: no key stays for root" '[ "$(cat "$FX/root/.ssh/authorized_keys")" = "own key" ]'
+    check "SSH_PERMIT_ROOT=YES: ignored and reported, root closed" '[ "$rc" -eq 1 ] && has "not supported any more" && grep -qx "PermitRootLogin no" "$FX/$DROPIN" && ! grep -q "^sshusers:.*root" "$FX/etc/group"'
+    check "update from 1.7.0: keys of root from the context removed, own key kept" '[ "$(cat "$FX/root/.ssh/authorized_keys")" = "own key" ]'
+    before="$(snapshot)"; ctx USERNAME=bob SSH_PERMIT_ROOT=NO SSH_PUBLIC_KEY=$'k1\nk2'
+    check "SSH_PERMIT_ROOT=NO: no error, nothing changed" '[ "$rc" -eq 0 ] && [ "$before" = "$(snapshot)" ]'
+    ctx USERNAME=root SSH_PUBLIC_KEY=k1
+    check "USERNAME=root: root closed, reported" '[ "$rc" -eq 1 ] && has "nobody can log in" && grep -qx "PermitRootLogin no" "$FX/$DROPIN" && ! grep -q "^sshusers:.*root" "$FX/etc/group"'
     for name in 'ALL' '%wheel' 'a b' $'x ALL=(ALL) NOPASSWD:ALL\nbob' ghost; do
         rm -f "$FX/etc/sudoers.d/one-context"; echo stale > "$FX/etc/sudoers.d/one-context"; ctx USERNAME="$name"
         check "USERNAME '${name//$'"'"'\n'"'"'/|}': refused, no sudo rule" '[ "$rc" -eq 1 ] && gone etc/sudoers.d/one-context'
     done
     ctx
     check "no USERNAME: reported, no sudo rule" '[ "$rc" -eq 1 ] && has "nobody can log in" && gone etc/sudoers.d/one-context'
-    cp "$FX/$DROPIN" "$GDIR/keep"; ctx USERNAME=bob SSH_PERMIT_ROOT=YES STUB_FAIL=sshd
+    echo "# edited" >> "$FX/$DROPIN"; cp "$FX/$DROPIN" "$GDIR/keep"; ctx USERNAME=bob STUB_FAIL=sshd
     check "sshd rejects the configuration: previous drop-in restored" '[ "$rc" -eq 1 ] && cmp_file "$GDIR/keep" "$DROPIN" && has "is restored"'
     ctx USERNAME=bob STUB_FAIL=visudo
     check "visudo rejects the rule: no rule left" '[ "$rc" -eq 1 ] && gone etc/sudoers.d/one-context'

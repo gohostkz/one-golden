@@ -4,6 +4,37 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.8.0] - 2026-12-31
+
+### Removed
+
+- **`SSH_PERMIT_ROOT`.** Root cannot log in over SSH in any way, not even with a key: only on the console, or
+  through sudo of the context user. If the variable is still in the context, it is ignored and reported. On a
+  VM updated from 1.7.0 the keys it added for root and the membership of root in `sshusers` are removed.
+- **The temporary sshd for root after a failed final stage.** Use the console.
+
+### Added
+
+- A warning if root has no usable password, because the console is then closed too.
+
+### Changed
+
+- Shorter README and INSTALL: supported systems, requirements, a table of the parameters.
+
+### Tested on real VMs
+
+AlmaLinux 10 in QEMU, SELinux enforcing, immutable audit rules, one-context 6.6.1 and 7.5.80: cleanup and
+inspection of the disk, first boot, context changes, root refused over SSH and let in on the console, update
+from 1.7.0 with root open, a failing final stage, rollback.
+
+| CIS profile | Source VM | Clone made with 1.8.0 |
+|-------------|-----------|-----------------------|
+| Level 1 | 288 pass, 6 fail | 290 pass, 4 fail |
+| Level 2 | 393 pass, 14 fail | 395 pass, 12 fail |
+
+The remaining failures were there before the cleanup: partitions and audit files of the test VM, and the two
+exceptions in the README.
+
 ## [1.7.0] - 2026-12-31
 
 Result of an audit of a VM deployed from an image made with 1.6.0.
